@@ -1,22 +1,25 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="MatFile">
-  <title>MatFile</title>
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <!-- MatFile: ein NAS mit zwei Laufwerksschächten vor einem Ordner (Datei-Explorer für das NAS). Icon system (Matthix.Apps proposals/icon-system): main colour #3B82F6. -->
   <defs>
-    <linearGradient id="mf-bg" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#22d3ee" />
-      <stop offset="0.55" stop-color="#3b82f6" />
-      <stop offset="1" stop-color="#4f46e5" />
+    <linearGradient id="tile" x1="0" y1="0" x2="0.55" y2="1">
+      <stop offset="0" stop-color="#5DA7FF"/>
+      <stop offset="1" stop-color="#1661D4"/>
     </linearGradient>
+    <linearGradient id="paper" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#FFFFFF"/>
+      <stop offset="1" stop-color="#E8F1FF"/>
+    </linearGradient>
+    <filter id="lift" x="-25%" y="-25%" width="150%" height="160%">
+      <feDropShadow dx="0" dy="6" stdDeviation="7" flood-color="#012967" flood-opacity="0.4"/>
+    </filter>
   </defs>
-
-  <rect width="512" height="512" rx="112" fill="url(#mf-bg)" />
-
-  <!-- Angedeuteter Ordner hinter dem Buchstaben: die Herkunft bleibt sichtbar,
-       das Zeichen selbst ist aber das M. -->
-  <path d="M96 168c0-13.3 10.7-24 24-24h72l32 36h192c13.3 0 24 10.7 24 24v180c0 13.3-10.7 24-24 24H120c-13.3 0-24-10.7-24-24z"
-        fill="#ffffff" opacity="0.18" />
-
-  <!-- M in einem Zug gezeichnet - keine Schrift nötig, also überall gleich. -->
-  <path d="M152 372V186l104 104 104-104v186"
-        fill="none" stroke="#ffffff" stroke-width="52"
-        stroke-linecap="round" stroke-linejoin="round" />
+  <rect x="16" y="16" width="224" height="224" rx="52" fill="url(#tile)"/>
+  <path d="M48 70Q48 56 62 56H92Q99 56 103 61L111 70H150Q164 70 164 84V154Q164 168 150 168H62Q48 168 48 154Z" fill="#FFFFFF" fill-opacity="0.4"/>
+  <rect x="96" y="92" width="112" height="116" rx="22" fill="url(#paper)" filter="url(#lift)"/>
+  <rect x="114" y="118" width="76" height="26" rx="9" fill="#0045A7" fill-opacity="0.22"/>
+  <rect x="114" y="156" width="76" height="26" rx="9" fill="#0045A7" fill-opacity="0.22"/>
+  <circle cx="176" cy="131" r="5" fill="#0045A7"/>
+  <circle cx="176" cy="169" r="5" fill="#0045A7"/>
+  <rect x="124" y="127" width="30" height="8" rx="4" fill="#0045A7" fill-opacity="0.4"/>
+  <rect x="124" y="165" width="30" height="8" rx="4" fill="#0045A7" fill-opacity="0.4"/>
 </svg>
