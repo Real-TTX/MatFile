@@ -195,7 +195,7 @@ public sealed class IdentityUsersTests(IdentityFactory site) : IClassFixture<Ide
     [Fact]
     public async Task A_new_person_becomes_a_user_with_the_role_of_the_claim_and_a_session_with_the_id_token()
     {
-        var (target, cookie) = await SignInAsync(new MatIdentityPerson("sub-new", "new@example.com", "New Person", "newbie", "admin", "id-token-new", new()));
+        var (target, cookie) = await SignInAsync(new MatIdentityPerson("sub-new", "new@example.com", "New Person", "newbie", "admin", "id-token-new", new()) { EmailVerified = true });
         Assert.Equal("/files", target);
         Assert.Contains(SignIn.SessionCookie + "=", cookie);
 
@@ -209,7 +209,7 @@ public sealed class IdentityUsersTests(IdentityFactory site) : IClassFixture<Ide
         Assert.True(site.Db(db => db.ActivityLog.Any(a => a.UserId == user.Id && a.ActionType == "LoginMatIdentity")));
 
         // Die nächste Anmeldung findet dasselbe Konto über die Kennung und folgt einer geänderten Rolle.
-        await SignInAsync(new MatIdentityPerson("sub-new", "changed@example.com", "New Person", "newbie", "user", "id-token-2", new()));
+        await SignInAsync(new MatIdentityPerson("sub-new", "changed@example.com", "New Person", "newbie", "user", "id-token-2", new()) { EmailVerified = true });
         Assert.Equal(1, site.Db(db => db.User.Count(u => u.ExternalSubject == "sub-new")));
         Assert.Equal(["User"], SignIn.Roles(site, user.Id));
     }
@@ -217,13 +217,13 @@ public sealed class IdentityUsersTests(IdentityFactory site) : IClassFixture<Ide
     [Fact]
     public async Task Without_a_role_claim_a_new_person_gets_the_role_user_and_a_free_name()
     {
-        await SignInAsync(new MatIdentityPerson("sub-plain", "plain@example.com", null, "plain", null, null, new()));
+        await SignInAsync(new MatIdentityPerson("sub-plain", "plain@example.com", null, "plain", null, null, new()) { EmailVerified = true });
         var user = site.Db(db => db.User.Single(u => u.ExternalSubject == "sub-plain"));
         Assert.Equal("plain", user.Username);
         Assert.Equal(["User"], SignIn.Roles(site, user.Id));
 
         // Ohne Benutzernamen in den Claims kommt der Name aus der Adresse; ist er vergeben, bekommt er eine Nummer.
-        await SignInAsync(new MatIdentityPerson("sub-plain-2", "plain@other.example", null, null, null, null, new()));
+        await SignInAsync(new MatIdentityPerson("sub-plain-2", "plain@other.example", null, null, null, null, new()) { EmailVerified = true });
         Assert.Equal("plain-2", site.Db(db => db.User.Single(u => u.ExternalSubject == "sub-plain-2").Username));
     }
 
@@ -245,7 +245,7 @@ public sealed class IdentityUsersTests(IdentityFactory site) : IClassFixture<Ide
             return db.SaveChanges();
         });
 
-        var (target, _) = await SignInAsync(new MatIdentityPerson("sub-admin", null, "Admin", "admin", "user", "id-token-admin", new()));
+        var (target, _) = await SignInAsync(new MatIdentityPerson("sub-admin", null, "Admin", "admin", "user", "id-token-admin", new()) { EmailVerified = true });
         Assert.Equal("/files", target);
         Assert.Contains("Administrator", SignIn.Roles(site, admin.Id));
 
@@ -273,7 +273,7 @@ public sealed class IdentityUsersTests(IdentityFactory site) : IClassFixture<Ide
             return db.SaveChanges();
         });
 
-        var (target, cookie) = await SignInAsync(new MatIdentityPerson("sub-disabled", null, null, null, null, null, new()));
+        var (target, cookie) = await SignInAsync(new MatIdentityPerson("sub-disabled", null, null, null, null, null, new()) { EmailVerified = true });
         Assert.Equal("/Login?local=1&denied=1", target);
         Assert.DoesNotContain(SignIn.SessionCookie + "=", cookie);
     }
@@ -284,7 +284,7 @@ public sealed class IdentityUsersTests(IdentityFactory site) : IClassFixture<Ide
         SignIn.AddUser(site, "twin-a", "password-1", "twin@example.com", "User");
         SignIn.AddUser(site, "twin-b", "password-1", "Twin@Example.com", "User");
 
-        var (target, _) = await SignInAsync(new MatIdentityPerson("sub-twin", "twin@example.com", null, null, null, null, new()));
+        var (target, _) = await SignInAsync(new MatIdentityPerson("sub-twin", "twin@example.com", null, null, null, null, new()) { EmailVerified = true });
         Assert.Equal("/Login?local=1&denied=1", target);
         Assert.False(site.Db(db => db.User.Any(u => u.ExternalSubject == "sub-twin")));
     }
@@ -299,7 +299,7 @@ public sealed class IdentityUsersTests(IdentityFactory site) : IClassFixture<Ide
             return db.SaveChanges();
         });
 
-        var (target, _) = await SignInAsync(new MatIdentityPerson("sub-intruder", "linked@example.com", null, null, null, null, new()));
+        var (target, _) = await SignInAsync(new MatIdentityPerson("sub-intruder", "linked@example.com", null, null, null, null, new()) { EmailVerified = true });
         Assert.Equal("/Login?local=1&denied=1", target);
         Assert.Equal("sub-someone-else", site.Db(db => db.User.Single(u => u.Id == id).ExternalSubject));
     }
@@ -309,7 +309,7 @@ public sealed class IdentityUsersTests(IdentityFactory site) : IClassFixture<Ide
     {
         using var scope = site.Services.CreateScope();
         var http = site.Context(scope);
-        await MatIdentitySignIn.CompleteSignInAsync(http, new MatIdentityPerson("sub-out", "out@example.com", "Out", "out", "user", "id-token-out", new()), "/");
+        await MatIdentitySignIn.CompleteSignInAsync(http, new MatIdentityPerson("sub-out", "out@example.com", "Out", "out", "user", "id-token-out", new()) { EmailVerified = true }, "/");
         var cookies = new CookieContainer();
         foreach (var header in http.Response.Headers.SetCookie)
         {

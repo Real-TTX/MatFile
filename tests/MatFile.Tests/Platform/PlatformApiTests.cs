@@ -27,7 +27,7 @@ public sealed class PlatformDefinitionTests(MatFileFactory site) : IClassFixture
 
         using var doc = JsonDocument.Parse(json);
         var app = doc.RootElement.GetProperty("app");
-        Assert.Equal(1, doc.RootElement.GetProperty("contract").GetInt32());
+        Assert.Equal(2, doc.RootElement.GetProperty("contract").GetInt32());
         Assert.Equal("matfile", app.GetProperty("id").GetString());
         Assert.Equal("#3472d8", app.GetProperty("accent").GetString());
         Assert.Equal(AppInfo.CurrentVersion, app.GetProperty("version").GetString());

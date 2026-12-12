@@ -73,7 +73,7 @@ public sealed class BackchannelLogoutTests(IdentityFactory site) : IClassFixture
     }
 
     private static MatIdentityPerson Person(string subject, string sessionId)
-        => new(subject, subject + "@example.com", null, subject, "user", "id-token-" + sessionId, new()) { SessionId = sessionId };
+        => new(subject, subject + "@example.com", null, subject, "user", "id-token-" + sessionId, new()) { SessionId = sessionId, EmailVerified = true };
 
     /// <summary>Die Person meldet sich über MatIdentity an (der Callback ohne laufendes MatIdentity); ein Browser mit dem Sitzungscookie.</summary>
     private async Task<HttpClient> SignedInBrowserAsync(MatIdentityPerson person)

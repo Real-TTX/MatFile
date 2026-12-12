@@ -122,7 +122,7 @@ public sealed partial class PendingLinkTests
     public async Task A_matching_user_name_needs_the_proof_as_well()
     {
         using var site = Site(out var claimedId);
-        var (target, setCookie, _) = await MatIdentitySignInAsync(site, new MatIdentityPerson("sub-name", null, "Claimer", ClaimedName, null, null, new()));
+        var (target, setCookie, _) = await MatIdentitySignInAsync(site, new MatIdentityPerson("sub-name", null, "Claimer", ClaimedName, null, null, new()) { EmailVerified = true });
 
         Assert.Equal("/Login?local=1&link=1", target);
         Assert.DoesNotContain(SignIn.SessionCookie + "=", setCookie);
@@ -155,7 +155,7 @@ public sealed partial class PendingLinkTests
         return site;
     }
 
-    private static MatIdentityPerson Person() => new("sub-victim", ClaimedAddress, "Victim", "victim", "admin", "id-token-victim", new()) { SessionId = "sid-victim" };
+    private static MatIdentityPerson Person() => new("sub-victim", ClaimedAddress, "Victim", "victim", "admin", "id-token-victim", new()) { SessionId = "sid-victim", EmailVerified = true };
 
     /// <summary>Die Person meldet sich bei MatIdentity an (der Callback ohne laufendes MatIdentity); ein Browser, der behält, was der Callback gesetzt hat.</summary>
     private static async Task<(string Target, string SetCookie, HttpClient Browser)> MatIdentitySignInAsync(IdentityFactory site, MatIdentityPerson person)
