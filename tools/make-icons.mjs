@@ -1,6 +1,6 @@
 // Erzeugt das Icon-Set aus wwwroot/icons/matfile.svg.
 //
-// Kein npm, keine Bildbibliothek: Edge rendert das SVG im Headless-Modus und
+// Kein npm, keine Bildbibliothek: Playwrights Headless-Shell rendert das SVG im Headless-Modus und
 // liefert die PNGs, die favicon.ico setzt dieses Skript selbst zusammen.
 // Aufruf:  node tools/make-icons.mjs
 import { spawn } from 'node:child_process';
@@ -24,13 +24,10 @@ const PNGS = [
     { size: 512, file: 'matfile-maskable-512.png', maskable: true }
 ];
 
-const EDGE = [
-    'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
-    'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe'
-].find(p => existsSync(p));
+const EDGE = __headlessShell();
 
 if (!EDGE) {
-    console.error('Microsoft Edge nicht gefunden - das Skript braucht ihn zum Rendern.');
+    console.error('Playwrights Headless-Shell nicht gefunden (npx playwright-core install chromium-headless-shell) - das Skript braucht sie zum Rendern.');
     process.exit(1);
 }
 
@@ -155,3 +152,18 @@ writeFileSync(join(iconDir, '..', 'favicon.ico'), ico);
 console.log(`favicon.ico                  ${parts.map(p => p.size).join('/')}px  ${ico.length} Bytes`);
 
 process.exit(0);
+
+// Playwright's own headless shell, never Edge or Chrome on Windows: each of their starts with a fresh
+// profile counts as a failed Windows sign-in (ten lock the account).
+function __headlessShell() {
+  const fs = process.getBuiltinModule('fs'), path = process.getBuiltinModule('path');
+  const custom = process.env.PLAYWRIGHT_BROWSERS_PATH;
+  const root = custom && custom !== '0' ? custom : path.join(process.env.LOCALAPPDATA || '', 'ms-playwright');
+  const shells = fs.existsSync(root) ? fs.readdirSync(root).filter(d => d.startsWith('chromium_headless_shell-')) : [];
+  shells.sort((a, b) => Number(b.split('-')[1]) - Number(a.split('-')[1]));
+  for (const d of shells) {
+    const exe = path.join(root, d, 'chrome-headless-shell-win64', 'chrome-headless-shell.exe');
+    if (fs.existsSync(exe)) return exe;
+  }
+  return null;
+}

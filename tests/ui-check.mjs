@@ -1,4 +1,4 @@
-// Startet Edge headless, meldet sich an, oeffnet den Explorer und meldet
+// Startet Playwrights Headless-Shell (nie Edge oder Chrome), meldet sich an, oeffnet den Explorer und meldet
 // Konsolenfehler plus einen Screenshot. Ohne npm-Abhaengigkeiten (CDP ueber WebSocket).
 import { spawn } from 'node:child_process';
 import { writeFileSync, mkdtempSync, existsSync } from 'node:fs';
@@ -11,10 +11,7 @@ const PASS = process.argv[4] || 'MatFile-Test-2026';
 const OUT = process.argv[5] || 'explorer.png';
 const PORT = 9333;
 
-const EDGE = [
-    'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
-    'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe'
-].find(p => existsSync(p));
+const EDGE = __headlessShell();
 
 const profile = mkdtempSync(join(tmpdir(), 'mfedge-'));
 
@@ -41,7 +38,7 @@ async function targets() {
         } catch { /* Browser startet noch */ }
         await sleep(250);
     }
-    throw new Error('Edge hat den Debug-Port nicht geoeffnet');
+    throw new Error('Der Browser hat den Debug-Port nicht geoeffnet');
 }
 
 const page = await targets();
@@ -633,3 +630,18 @@ console.log(JSON.stringify({
 socket.close();
 edge.kill();
 process.exit(consoleErrors.length > 0 || scriptErrors.length > 0 ? 1 : 0);
+
+// Playwright's own headless shell, never Edge or Chrome on Windows: each of their starts with a fresh
+// profile counts as a failed Windows sign-in (ten lock the account).
+function __headlessShell() {
+  const fs = process.getBuiltinModule('fs'), path = process.getBuiltinModule('path');
+  const custom = process.env.PLAYWRIGHT_BROWSERS_PATH;
+  const root = custom && custom !== '0' ? custom : path.join(process.env.LOCALAPPDATA || '', 'ms-playwright');
+  const shells = fs.existsSync(root) ? fs.readdirSync(root).filter(d => d.startsWith('chromium_headless_shell-')) : [];
+  shells.sort((a, b) => Number(b.split('-')[1]) - Number(a.split('-')[1]));
+  for (const d of shells) {
+    const exe = path.join(root, d, 'chrome-headless-shell-win64', 'chrome-headless-shell.exe');
+    if (fs.existsSync(exe)) return exe;
+  }
+  return null;
+}

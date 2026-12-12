@@ -11,10 +11,7 @@ const ROOT = process.argv[4] || 'Suche';
 const OUT = process.argv[5] || 'search.png';
 const PORT = 9368;
 
-const EDGE = [
-    'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
-    'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe'
-].find(p => existsSync(p));
+const EDGE = __headlessShell();
 
 const profile = mkdtempSync(join(tmpdir(), 'mfsearch-'));
 const edge = spawn(EDGE, ['--headless=new', `--remote-debugging-port=${PORT}`, `--user-data-dir=${profile}`,
@@ -312,3 +309,18 @@ console.log(JSON.stringify({
 socket.close();
 edge.kill();
 process.exit(consoleErrors.length > 0 ? 1 : 0);
+
+// Playwright's own headless shell, never Edge or Chrome on Windows: each of their starts with a fresh
+// profile counts as a failed Windows sign-in (ten lock the account).
+function __headlessShell() {
+  const fs = process.getBuiltinModule('fs'), path = process.getBuiltinModule('path');
+  const custom = process.env.PLAYWRIGHT_BROWSERS_PATH;
+  const root = custom && custom !== '0' ? custom : path.join(process.env.LOCALAPPDATA || '', 'ms-playwright');
+  const shells = fs.existsSync(root) ? fs.readdirSync(root).filter(d => d.startsWith('chromium_headless_shell-')) : [];
+  shells.sort((a, b) => Number(b.split('-')[1]) - Number(a.split('-')[1]));
+  for (const d of shells) {
+    const exe = path.join(root, d, 'chrome-headless-shell-win64', 'chrome-headless-shell.exe');
+    if (fs.existsSync(exe)) return exe;
+  }
+  return null;
+}
