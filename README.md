@@ -346,7 +346,7 @@ development stack keeps its storage locations:
 .\tests\run-all.ps1
 ```
 
-On top of that there are browser checks driving headless Edge (no npm involved) – details in
+On top of that there are browser checks driving Playwright's headless shell (no npm involved) – details in
 [`tests/README.md`](tests/README.md) (German).
 
 ## How it is built

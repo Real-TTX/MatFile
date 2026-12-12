@@ -120,7 +120,7 @@ die Dateiliste sichtbar bleibt, die Menüleiste nicht umbricht (sondern schiebt)
 man auf dem Telefon aus den Details wieder zur Liste kommt. Der Exitcode ist 1, sobald
 eine dieser Bedingungen kippt – die Ausgabe nennt dann Breite und Grund.
 
-Benötigt Node (nur für diesen Check, nicht für den Build) und Microsoft Edge.
+Benötigt Node (nur für diesen Check, nicht für den Build) und Playwrights Headless-Shell (`npx playwright-core install chromium-headless-shell`).
 
 Weicht das Startkennwort ab (z. B. per `MATFILE_ADMIN_PASSWORD` gesetzt), lässt es sich
 mit `-SeedPassword <kennwort>` übergeben.
