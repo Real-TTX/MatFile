@@ -1,0 +1,20 @@
+@* Kopf jeder Seite: Icons, Farben, das Toolkit aus dem Paket (erst das Boot-Skript, dann seine CSS-Teile), danach MatFiles eigenes CSS. *@
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<meta name="color-scheme" content="light dark" />
+<meta name="robots" content="noindex" />
+<title>@(ViewData["Title"] is string title && title != "MatFile" ? $"{title} · MatFile" : "MatFile")</title>
+<link rel="icon" href="~/icons/matfile.svg" type="image/svg+xml" />
+<link rel="icon" href="~/favicon.ico" sizes="16x16 32x32 48x48" />
+<link rel="apple-touch-icon" href="~/icons/apple-touch-icon.png" />
+<link rel="manifest" href="~/site.webmanifest" />
+<meta name="theme-color" content="#f1f4fa" media="(prefers-color-scheme: light)" />
+<meta name="theme-color" content="#121419" media="(prefers-color-scheme: dark)" />
+<meta name="mobile-web-app-capable" content="yes" />
+<meta name="apple-mobile-web-app-title" content="MatFile" />
+<script src="@UiAssets.BootScript" asp-append-version="true"></script>
+@foreach (var stylesheet in UiAssets.Stylesheets)
+{
+    <link rel="stylesheet" href="@stylesheet" asp-append-version="true" />
+}
+<link rel="stylesheet" href="~/css/matfile.css" asp-append-version="true" />

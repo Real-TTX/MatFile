@@ -7,9 +7,12 @@ ARG MATFILE_VERSION=""
 WORKDIR /src
 
 # Erst nur die Projektdateien -> Restore bleibt gecacht, solange sich Pakete nicht ändern.
-COPY Directory.Build.props version.props ./
+COPY Directory.Build.props version.props nuget.config ./
 COPY src/MatFile.Web/MatFile.Web.csproj src/MatFile.Web/
-RUN dotnet restore src/MatFile.Web/MatFile.Web.csproj
+# MatUi kommt aus GitHub Packages, das auch zum Lesen ein Token will (Build-Secret nuget_auth_token, nie in einer Schicht).
+RUN --mount=type=secret,id=nuget_auth_token,required=false \
+    NUGET_AUTH_TOKEN="$(cat /run/secrets/nuget_auth_token 2>/dev/null || true)" \
+    dotnet restore src/MatFile.Web/MatFile.Web.csproj
 
 COPY . .
 RUN dotnet publish src/MatFile.Web/MatFile.Web.csproj \

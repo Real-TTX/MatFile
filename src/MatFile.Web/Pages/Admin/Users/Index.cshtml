@@ -1,0 +1,56 @@
+@page
+@model MatFile.Web.Pages.Admin.Users.IndexModel
+@{
+    ViewData["Title"] = L["Admin.Users"].Value;
+    ViewData["Crumbs"] = new List<(string, string?)> { (L["Admin.Title"].Value, null), (L["Admin.Users"].Value, null) };
+}
+
+<div class="mat-list">
+    <partial name="_MatToolbar" model="Model.Toolbar" />
+
+    @if (Model.Items.Count == 0)
+    {
+        <partial name="_MatEmpty" model="@(new EmptyStateModel("user-circle", L["User.Empty"].Value, L["List.ChangeTools"].Value, false, ResetUrl: Model.Toolbar.UrlReset()))" />
+    }
+    else
+    {
+        <mat-table caption="@L["Admin.Users"]">
+            <thead>
+                <tr>
+                    <th scope="col">@L["User.DisplayName"]</th>
+                    <th scope="col" class="mat-hide-sm">@L["User.Email"]</th>
+                    <th scope="col">@L["User.Roles"]</th>
+                    <th scope="col">@L["User.Status"]</th>
+                    <th scope="col" class="mat-hide-sm">@L["User.LastLogin"]</th>
+                </tr>
+            </thead>
+            <tbody>
+                @foreach (var user in Model.Items)
+                {
+                    <tr>
+                        <td class="mat-table__primary" data-label="@L["User.DisplayName"]">
+                            <div class="mat-table__name">
+                                <span class="mat-avatar mat-avatar--sm" aria-hidden="true">@UiHtml.Initials(user.DisplayName)</span>
+                                <span><a href="/Admin/Users/Edit?id=@user.Id">@user.DisplayName</a><small>@user.Username</small></span>
+                            </div>
+                        </td>
+                        <td data-label="@L["User.Email"]" class="mat-hide-sm">@(user.Email ?? "–")</td>
+                        <td data-label="@L["User.Roles"]">@(user.Roles.Count == 0 ? "–" : string.Join(", ", user.Roles))</td>
+                        <td data-label="@L["User.Status"]">
+                            @if (!user.IsActive) { <span class="mat-pill mat-pill--plain">@L["User.Inactive"]</span> }
+                            else if (user.IsLocked) { <span class="mat-pill mat-pill--warn">@L["User.Locked"]</span> }
+                            else { <span class="mat-pill mat-pill--ok">@L["User.Active"]</span> }
+                        </td>
+                        <td data-label="@L["User.LastLogin"]" class="mat-hide-sm">@(user.LastLoginDate is null ? L["Common.Never"].Value : UiDates.Stamp(user.LastLoginDate))</td>
+                    </tr>
+                }
+            </tbody>
+        </mat-table>
+    }
+
+    <partial name="_MatPager" model="Model.Pager" />
+
+    <div class="mat-actions">
+        <a class="mat-btn mat-btn--primary" href="/Admin/Users/Edit">@UiHtml.Icon("plus")<span>@L["User.New.Title"]</span></a>
+    </div>
+</div>

@@ -1,24 +1,15 @@
 @page
 @model ErrorModel
 @{
+    Layout = "_LayoutAuth";
     ViewData["Title"] = Model.Title;
+    ViewData["PageSub"] = Model.Message;
 }
 
-<div class="mf-container mf-container-narrow">
-    <div class="mf-card">
-        <h1>@Model.Title</h1>
-        <p class="mf-muted">@Model.Message</p>
-
-        @if (Model.ShowRequestId)
-        {
-            <dl class="mf-facts">
-                <dt>@L["Error.RequestId"]</dt>
-                <dd class="mf-mono">@Model.RequestId</dd>
-            </dl>
-        }
-
-        <div class="mf-actions">
-            <a class="mf-btn mf-btn-primary" href="/">@L["Error.Home"]</a>
-        </div>
-    </div>
+<div class="mat-btn-row mat-btn-row--plain">
+    <a class="mat-btn mat-btn--primary mat-btn--block" href="/">@UiHtml.Icon("home")<span>@L["Error.Home"]</span></a>
 </div>
+@if (Model.ShowRequestId)
+{
+    <p class="mf-request-id mat-muted">@L["Error.RequestId"] <span class="mat-mono">@Model.RequestId</span></p>
+}

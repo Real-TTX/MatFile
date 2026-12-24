@@ -1,5 +1,10 @@
 name: matfile
 
+# Nur für den eigenen Bau: MatUi (Oberfläche) liegt in GitHub Packages, das ein Token mit read:packages verlangt.
+secrets:
+  nuget_auth_token:
+    environment: NUGET_AUTH_TOKEN
+
 services:
   matfile:
     image: ${MATFILE_IMAGE:-matfile:local}
@@ -7,6 +12,7 @@ services:
     build:
       context: .
       dockerfile: docker/Dockerfile
+      secrets: [nuget_auth_token]
       args:
         MATFILE_VERSION: ${MATFILE_VERSION:-}
     restart: unless-stopped

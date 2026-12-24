@@ -1,0 +1,51 @@
+@page
+@model MatFile.Web.Pages.Admin.SystemModel
+@inject AppInfo AppInfo
+@{
+    ViewData["Title"] = L["Admin.System"].Value;
+    ViewData["Crumbs"] = new List<(string, string?)> { (L["Admin.Title"].Value, null), (L["Admin.System"].Value, null) };
+    ViewData["Width"] = "narrow";
+    ViewData["OwnHead"] = true;
+}
+
+<div class="mf-about">
+    <span class="mat-logo mat-logo--lg"><img src="~/icons/matfile.svg" alt="" width="56" height="56" /></span>
+    <div>
+        <h1>MatFile</h1>
+        <p class="mat-muted">@AppInfo.Version · @AppInfo.Channel</p>
+    </div>
+</div>
+
+<form class="mat-form" method="post" novalidate>
+    <partial name="_MatFormSummary" model="ViewData.ModelState" />
+
+    <div class="mat-card">
+        <div class="mat-card__head">@UiHtml.Icon("login")<h2 class="mat-card__title">@L["System.SignIn"]</h2></div>
+        <div class="mat-card__body mat-form">
+            <mat-field name="SessionLifetimeDays" kind="number" label="@L["System.SessionLifetime"]" value="@Model.SessionLifetimeDays" min="1" max="365" required hint="@L["System.SessionLifetimeHint"]" />
+            <mat-field name="LoginMaxFailedAttempts" kind="number" label="@L["System.MaxFailedAttempts"]" value="@Model.LoginMaxFailedAttempts" min="1" max="50" required />
+            <mat-field name="LoginLockoutMinutes" kind="number" label="@L["System.LockoutMinutes"]" value="@Model.LoginLockoutMinutes" min="1" max="1440" required />
+            <mat-field name="LoginAttemptsPerMinute" kind="number" label="@L["System.AttemptsPerMinute"]" value="@Model.LoginAttemptsPerMinute" min="3" max="1000" required hint="@L["System.AttemptsPerMinuteHint"]" />
+            <mat-field name="MinPasswordLength" kind="number" label="@L["System.MinPasswordLength"]" value="@Model.MinPasswordLength" min="4" max="128" required />
+        </div>
+    </div>
+
+    <div class="mat-card">
+        <div class="mat-card__head">@UiHtml.Icon("upload")<h2 class="mat-card__title">@L["Explorer.Upload"]</h2></div>
+        <div class="mat-card__body mat-form">
+            <mat-field name="MaxUploadMegabytes" kind="number" label="@L["System.MaxUpload"]" value="@Model.MaxUploadMegabytes" min="0" max="1048576" required hint="@L["System.MaxUploadHint"]" />
+        </div>
+    </div>
+
+    <div class="mat-card">
+        <div class="mat-card__head">@UiHtml.Icon("shield")<h2 class="mat-card__title">@L["System.Security"]</h2></div>
+        <div class="mat-card__body mat-form">
+            <mat-field name="RequireSecureCookie" kind="switch" label="@L["System.SecureCookie"]" value="@Model.RequireSecureCookie" hint="@L["System.AfterRestart"]" />
+            <mat-field name="RequirePasswordChangeOnFirstLogin" kind="switch" label="@L["System.FirstLogin"]" value="@Model.RequirePasswordChangeOnFirstLogin" hint="@L["System.FirstLoginHint"]" />
+        </div>
+    </div>
+
+    <mat-buttons save="@L["Common.Save"]" />
+</form>
+
+<p class="mat-muted mf-config-file">@L["System.ConfigFile"]: <span class="mat-mono">@Model.ConfigFile</span></p>

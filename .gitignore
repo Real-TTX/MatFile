@@ -29,3 +29,6 @@ Thumbs.db
 .env
 appsettings.Local.json
 docker-compose.override.yml
+
+# Oberflächentests
+node_modules/

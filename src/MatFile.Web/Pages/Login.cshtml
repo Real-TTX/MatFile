@@ -1,73 +1,75 @@
 @page
 @model LoginModel
 @{
+    Layout = "_LayoutAuth";
     ViewData["Title"] = L["Login.Title"].Value;
+    ViewData["PageSub"] = L["Login.Subtitle"].Value;
 }
 
-<div class="mf-auth">
-    <div class="mf-card">
-        <img class="mf-auth-logo" src="~/icons/matfile.svg" alt="" />
-        <h1>@L["Login.Title"]</h1>
-        <p class="mf-muted">@L["Login.Subtitle"]</p>
-
-        @if (Model.PendingLink is not null)
-        {
-            <div class="mf-alert mf-alert-warning" role="status" id="login-link">
-                <p>@L["Login.LinkExplain"]</p>
-                <p>@L["Login.LinkHow"]</p>
-            </div>
-        }
-        else if (Model.LinkExpired)
-        {
-            <div class="mf-alert mf-alert-warning" role="status" id="login-link-expired">@L["Login.LinkExpired"]</div>
-        }
-
-        @if (Model.SsoError)
-        {
-            <div class="mf-alert mf-alert-error" role="alert" id="login-sso-error">@L["Login.SsoError"]</div>
-        }
-
-        @if (Model.Denied)
-        {
-            <div class="mf-alert mf-alert-error" role="alert" id="login-denied">@L["Login.Denied"]</div>
-        }
-
-        @if (Model.SignedOut)
-        {
-            <div class="mf-alert mf-alert-success" role="status">@L["Login.SignedOut"]</div>
-        }
-
-        @if (!string.IsNullOrEmpty(Model.ErrorMessage))
-        {
-            <div class="mf-alert mf-alert-error" role="alert">@Model.ErrorMessage</div>
-        }
-
-        <form method="post" class="mf-form" id="login-form">
-            <input type="hidden" asp-for="ReturnUrl" />
-
-            <div class="mf-field">
-                <label asp-for="Input.Username">@L["Login.Username"]</label>
-                <input asp-for="Input.Username" autocomplete="username" autofocus required />
-                <span asp-validation-for="Input.Username" class="mf-field-error"></span>
-            </div>
-
-            <div class="mf-field">
-                <label asp-for="Input.Password">@L["Login.Password"]</label>
-                <input asp-for="Input.Password" type="password" autocomplete="current-password" required />
-                <span asp-validation-for="Input.Password" class="mf-field-error"></span>
-            </div>
-
-            <div class="mf-actions">
-                <button type="submit" class="mf-btn mf-btn-primary">@(Model.PendingLink is not null ? L["Login.LinkSubmit"] : L["Login.Submit"])</button>
-                @if (Model.PendingLink is not null)
-                {
-                    <button type="submit" class="mf-btn" asp-page-handler="CancelLink" formnovalidate id="login-link-cancel">@L["Login.LinkCancel"]</button>
-                }
-                else if (Model.IdentityEnabled)
-                {
-                    <a class="mf-btn mf-btn-quiet" href="@Model.IdentitySignInUrl" id="login-identity">@L["Login.WithIdentity"]</a>
-                }
-            </div>
-        </form>
+@if (Model.PendingLink is not null)
+{
+    <div class="mat-alert mat-alert--info" role="status" id="login-link">
+        @UiHtml.Icon("link")
+        <div class="mat-alert__body"><p>@L["Login.LinkExplain"]</p><p>@L["Login.LinkHow"]</p></div>
     </div>
-</div>
+}
+else if (Model.LinkExpired)
+{
+    <div class="mat-alert mat-alert--warning" role="status" id="login-link-expired">
+        @UiHtml.Icon("alert")
+        <div class="mat-alert__body">@L["Login.LinkExpired"]</div>
+    </div>
+}
+
+@if (Model.SsoError)
+{
+    <div class="mat-alert mat-alert--warning" role="alert" id="login-sso-error">
+        @UiHtml.Icon("alert")
+        <div class="mat-alert__body">@L["Login.SsoError"]</div>
+    </div>
+}
+
+@if (Model.Denied)
+{
+    <div class="mat-alert mat-alert--danger" role="alert" id="login-denied">
+        @UiHtml.Icon("x-circle")
+        <div class="mat-alert__body">@L["Login.Denied"]</div>
+    </div>
+}
+
+@if (Model.SignedOut)
+{
+    <div class="mat-alert mat-alert--info" role="status">
+        @UiHtml.Icon("info")
+        <div class="mat-alert__body">@L["Login.SignedOut"]</div>
+    </div>
+}
+
+@if (!string.IsNullOrEmpty(Model.ErrorMessage))
+{
+    <div class="mat-alert mat-alert--danger" role="alert">
+        @UiHtml.Icon("x-circle")
+        <div class="mat-alert__body">@Model.ErrorMessage</div>
+    </div>
+}
+
+<form class="mat-form" method="post" novalidate id="login-form">
+    <input type="hidden" asp-for="ReturnUrl" />
+    <mat-field name="Input.Username" label="@L["Login.Username"]" value="@Model.Input.Username" required autocomplete="username" autofocus msg-required="@L["Login.UsernameRequired"]" />
+    <mat-field name="Input.Password" kind="password" label="@L["Login.Password"]" required autocomplete="current-password" msg-required="@L["Login.PasswordRequired"]" />
+    <div class="mat-btn-row mat-btn-row--plain">
+        <button type="submit" class="mat-btn mat-btn--primary mat-btn--block">@UiHtml.Icon("login")<span>@(Model.PendingLink is not null ? L["Login.LinkSubmit"] : L["Login.Submit"])</span></button>
+    </div>
+    @if (Model.PendingLink is not null)
+    {
+        <div class="mat-btn-row mat-btn-row--plain">
+            <button type="submit" class="mat-btn mat-btn--secondary mat-btn--block" asp-page-handler="CancelLink" formnovalidate id="login-link-cancel">@UiHtml.Icon("x")<span>@L["Login.LinkCancel"]</span></button>
+        </div>
+    }
+    else if (Model.IdentityEnabled)
+    {
+        <div class="mat-btn-row mat-btn-row--plain">
+            <a class="mat-btn mat-btn--secondary mat-btn--block" href="@Model.IdentitySignInUrl" id="login-identity">@UiHtml.Icon("shield")<span>@L["Login.WithIdentity"]</span></a>
+        </div>
+    }
+</form>

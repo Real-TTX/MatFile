@@ -1,0 +1,44 @@
+@using System.Globalization
+@inject AppInfo AppInfo
+@inject UiSprite Sprite
+@{
+    // Eine Seite ohne Menü: Anmeldung, Kennwort, Fehler. Eine Karte in der Mitte, darunter Sprache und Version.
+    var culture = CultureInfo.CurrentUICulture.TwoLetterISOLanguageName;
+    var returnUrl = Context.Request.Path + Context.Request.QueryString;
+}
+<!DOCTYPE html>
+<html @ShellTexts.RootAttributes(L)>
+<head>
+    <partial name="_Head" />
+</head>
+<body>
+    <a class="mat-skip" href="#main">@L["Shell.SkipToContent"]</a>
+    @Html.Raw(Sprite.Html)
+    <main class="mat-auth" id="main">
+        <div class="mat-auth__card">
+            <div class="mat-auth__brand">
+                <span class="mat-logo"><img src="~/icons/matfile.svg" alt="" width="56" height="56" /></span>
+                <h1>@ViewData["Title"]</h1>
+                @if (ViewData["PageSub"] is string sub && sub.Length > 0)
+                {
+                    <p class="mat-muted">@sub</p>
+                }
+            </div>
+            @RenderBody()
+        </div>
+        <footer class="mat-footer mat-footer--plain mf-auth-foot">
+            <form method="post" asp-page="/SetLanguage">
+                <input type="hidden" name="returnUrl" value="@returnUrl" />
+                <div class="mat-seg" role="group" aria-label="@L["Language.Choose"]">
+                    @foreach (var (code, label, name) in MatFileCultures.Supported)
+                    {
+                        <button type="submit" class="mat-seg__btn" name="culture" value="@code" aria-pressed="@(code == culture ? "true" : "false")" lang="@code" title="@name">@label</button>
+                    }
+                </div>
+            </form>
+            <p class="mat-footer__text">MatFile @AppInfo.Version</p>
+        </footer>
+    </main>
+    <script src="@UiAssets.Script" asp-append-version="true"></script>
+</body>
+</html>

@@ -1,77 +1,191 @@
 @using System.Globalization
 @inject AppInfo AppInfo
+@inject UiSprite Sprite
 @{
-    var currentCulture = CultureInfo.CurrentUICulture.TwoLetterISOLanguageName;
-    var returnUrl = Context.Request.Path + Context.Request.QueryString;
-    var isFullBleed = (ViewData["Layout"] as string) == "full";
+    // Eine Seite setzt: Title, PageSub (eine Zeile darunter), Crumbs (Liste aus (Text, Url?)), Width ("narrow" oder "wide"), OwnHead.
+    // Der Explorer bringt Menü und obere Leiste selbst mit (Sections "Nav" und "Topbar"); alles andere ist die Verwaltung.
+    var title = ViewData["Title"] as string ?? "MatFile";
+    var sub = ViewData["PageSub"] as string;
+    var crumbs = ViewData["Crumbs"] as IReadOnlyList<(string Text, string? Url)> ?? [];
+    var width = ViewData["Width"] as string;
+    var isExplorer = ViewData["Area"] as string == "files";
+    var path = Context.Request.Path.Value ?? "/";
+    var returnUrl = isExplorer ? "/" : path + Context.Request.QueryString;
+    var culture = CultureInfo.CurrentUICulture.TwoLetterISOLanguageName;
+    var name = User.GetDisplayName();
 
-    // Erscheinungsbild aus dem Cookie, damit die Seite ohne Aufblitzen richtig startet.
-    var theme = Context.Request.Cookies["matfile.theme"];
-    if (theme is not ("light" or "dark"))
-    {
-        theme = "auto";
-    }
+    (string Url, string Icon, string Key, bool Show)[] areas =
+    [
+        ("/Admin/Users", "user-circle", "Admin.Users", User.HasPermission(Permission.ManageUsers)),
+        ("/Admin/Roles", "shield", "Admin.Roles", User.HasPermission(Permission.ManageRoles)),
+        ("/Admin/Locations", "server", "Admin.Roots", User.HasPermission(Permission.ManageRoots)),
+        ("/Admin/Activity", "activity", "Activity.Title", User.HasPermission(Permission.ViewActivityLog)),
+        ("/Admin/System", "settings", "Admin.System", User.HasPermission(Permission.ManageSettings)),
+    ];
+    var adminUrl = areas.FirstOrDefault(a => a.Show).Url;
 }
 <!DOCTYPE html>
-<html lang="@currentCulture" data-theme="@theme">
+<html @ShellTexts.RootAttributes(L)>
 <head>
-    <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
-    <title>@ViewData["Title"] &middot; MatFile</title>
-    @* Moderne Browser nehmen das SVG, ältere und Windows-Verknüpfungen die ICO. *@
-    <link rel="icon" href="~/icons/matfile.svg" type="image/svg+xml" />
-    <link rel="icon" href="~/favicon.ico" sizes="16x16 32x32 48x48" />
-    <link rel="apple-touch-icon" href="~/icons/apple-touch-icon.png" />
-    <link rel="manifest" href="~/site.webmanifest" />
-    <meta name="theme-color" content="#3b82f6" />
-    <link rel="stylesheet" href="~/css/matfile.css" asp-append-version="true" />
+    <partial name="_Head" />
+    <script>
+        // Die gezogene Breite des Menüs, bevor die Seite zu sehen ist.
+        try { const w = +localStorage.getItem('matfile-nav-w'); if (w >= 220 && w <= 480) document.documentElement.style.setProperty('--mat-nav-w', w + 'px'); } catch { }
+    </script>
     @await RenderSectionAsync("Head", required: false)
 </head>
 <body>
-    <div class="mf-app @(isFullBleed ? "mf-app-full" : string.Empty)">
-        <header class="mf-topbar">
-            <a class="mf-brand" href="/">
-                <img src="~/icons/matfile.svg" alt="" />
-                <span>MatFile</span>
-            </a>
-            <span class="mf-spacer"></span>
+    <a class="mat-skip" href="#main">@L["Shell.SkipToContent"]</a>
+    @Html.Raw(Sprite.Html)
 
-            @* Im Explorer sitzen Sprache, Erscheinungsbild und Konto unten links in der Seitenleiste. *@
-            @if (!isFullBleed)
+    <div class="mat-app">
+        <aside class="mat-nav" id="mat-nav">
+            <div class="mat-nav__brand">
+                <a href="/" aria-label="@L["Shell.HomeLabel"]">
+                    <span class="mat-logo"><img src="~/icons/matfile.svg" alt="" width="38" height="38" /></span>
+                    <span><span class="mat-nav__name">MatFile</span></span>
+                </a>
+                <button type="button" class="mat-btn mat-btn--ghost mat-btn--icon mat-nav__close" data-nav-close aria-label="@L["Shell.CloseMenu"]">@UiHtml.Icon("x")</button>
+            </div>
+
+            @if (IsSectionDefined("Nav"))
             {
-                <partial name="_LanguageDialog" />
-                <partial name="_ThemeToggle" />
+                @await RenderSectionAsync("Nav")
+            }
+            else
+            {
+                <nav class="mat-nav__scroll" aria-label="@L["Admin.Title"]">
+                    <ul class="mat-nav__list">
+                        @foreach (var area in areas.Where(a => a.Show))
+                        {
+                            var active = path.StartsWith(area.Url, StringComparison.OrdinalIgnoreCase);
+                            <li><a class="mat-nav__item @(active ? "is-active" : "")" href="@area.Url" aria-current="@(active ? "page" : null)">@UiHtml.Icon(area.Icon)<span>@L[area.Key]</span></a></li>
+                        }
+                    </ul>
+                </nav>
+            }
 
-                if (User.Identity?.IsAuthenticated == true)
+            <div class="mat-nav__foot">
+                @if (adminUrl is not null)
                 {
-                    <span class="mf-user" title="@User.Identity.Name">@User.GetDisplayName()</span>
-                    <a class="mf-btn mf-btn-quiet" asp-page="/Account/ChangePassword">@L["Layout.ChangePassword"]</a>
-                    <form method="post" asp-page="/Logout" class="mf-inline-form">
-                        <button type="submit" class="mf-btn mf-btn-quiet">@L["Layout.Logout"]</button>
-                    </form>
+                    <div class="mat-nav__switch mat-nav__switch--foot">
+                        <button type="button" class="mat-switcher" data-menu-toggle="nav-switch-menu" data-menu-place="top" aria-haspopup="menu" aria-expanded="false">
+                            <span class="mat-switcher__icon">@UiHtml.Icon(isExplorer ? "folder" : "settings")</span>
+                            <span class="mat-switcher__text"><small>@L["Shell.Menu"]</small><span class="mat-switcher__name">@L[isExplorer ? "Shell.Files" : "Admin.Title"]</span></span>
+                            @UiHtml.Icon("chevron-up", "mat-switcher__chev")
+                        </button>
+                    </div>
                 }
-            }
+                <div class="mat-nav__account">
+                    <button type="button" class="mat-user" data-menu-toggle="user-menu" data-menu-place="top" aria-haspopup="menu" aria-expanded="false">
+                        <span class="mat-avatar" aria-hidden="true">@UiHtml.Initials(name)</span>
+                        <span class="mat-user__text">
+                            <span class="mat-user__name">@name</span>
+                            <span class="mat-user__role">@User.Identity?.Name</span>
+                        </span>
+                        @UiHtml.Icon("chevron-up", "mat-user__chev")
+                    </button>
+                    <button type="button" class="mat-theme" data-theme-toggle data-theme-state="system" aria-label="@L["Shell.Theme"]" title="@L["Shell.Theme"]">
+                        <svg class="mat-icon" data-theme-icon="system" aria-hidden="true" focusable="false"><use href="#mat-i-monitor"></use></svg>
+                        <svg class="mat-icon" data-theme-icon="light" aria-hidden="true" focusable="false"><use href="#mat-i-sun"></use></svg>
+                        <svg class="mat-icon" data-theme-icon="dark" aria-hidden="true" focusable="false"><use href="#mat-i-moon"></use></svg>
+                    </button>
+                </div>
+                <div class="mat-nav__version">@AppInfo.Version</div>
+            </div>
+            <div class="mf-nav-resizer" data-nav-resizer role="separator" aria-orientation="vertical" aria-label="@L["Explorer.SidebarWidth"]" tabindex="0"></div>
+        </aside>
 
-            @* Im Explorer steht die Version unten links in der Seitenleiste. *@
-            @if (!isFullBleed)
+        <div class="mat-main @(isExplorer ? "mf-main" : "")">
+            @if (IsSectionDefined("Topbar"))
             {
-                <span class="mf-badge" title="@AppInfo.Channel">@AppInfo.Version</span>
+                @await RenderSectionAsync("Topbar")
             }
-        </header>
+            else
+            {
+                <header class="mat-topbar">
+                    <button type="button" class="mat-burger" data-nav-toggle aria-label="@L["Shell.OpenMenu"]" aria-controls="mat-nav" aria-expanded="false">@UiHtml.Icon("menu")</button>
+                    <nav class="mat-crumbs" aria-label="@L["Shell.Breadcrumb"]">
+                        <ol>
+                            @foreach (var (text, url) in crumbs.SkipLast(1))
+                            {
+                                <li>@if (url is null) { @text } else { <a href="@url">@text</a> }</li>
+                            }
+                            <li aria-current="page">@(crumbs.Count > 0 ? crumbs[^1].Text : title)</li>
+                        </ol>
+                    </nav>
+                </header>
+            }
 
-        <main class="mf-content @(isFullBleed ? "mf-content-full" : string.Empty)">
-            @RenderBody()
-        </main>
-
-        @if (!isFullBleed)
-        {
-            <footer class="mf-footer">
-                MatFile @AppInfo.Version &middot; @AppInfo.Channel
-            </footer>
-        }
+            @if (isExplorer)
+            {
+                <main class="mf-explorer" id="main" tabindex="-1">@RenderBody()</main>
+            }
+            else
+            {
+                <main class="mat-page @(width == "narrow" ? "mat-page--narrow" : width == "wide" ? "mat-page--wide" : "")" id="main">
+                    @if (ViewData["OwnHead"] is not true)
+                    {
+                        <div class="mat-page__head">
+                            <div class="mat-page__title">
+                                <h1>@title</h1>
+                                @if (!string.IsNullOrEmpty(sub))
+                                {
+                                    <p class="mat-page__sub">@sub</p>
+                                }
+                            </div>
+                        </div>
+                    }
+                    @RenderBody()
+                </main>
+            }
+        </div>
     </div>
 
-    <script src="~/js/matfile.js" asp-append-version="true"></script>
+    @if (adminUrl is not null)
+    {
+        <div class="mat-menu" id="nav-switch-menu" role="menu" aria-label="@L["Shell.Menu"]" hidden>
+            <a class="mat-menu__item" role="menuitemradio" aria-checked="@(isExplorer ? "true" : "false")" href="/">@UiHtml.Icon("folder")<span>@L["Shell.Files"]</span>@UiHtml.Icon("check", "mat-menu__check")</a>
+            <a class="mat-menu__item" role="menuitemradio" aria-checked="@(isExplorer ? "false" : "true")" href="@adminUrl">@UiHtml.Icon("settings")<span>@L["Admin.Title"]</span>@UiHtml.Icon("check", "mat-menu__check")</a>
+        </div>
+    }
+
+    <div class="mat-menu" id="user-menu" role="menu" aria-label="@name" hidden>
+        <div class="mat-menu__head">
+            <span class="mat-avatar" aria-hidden="true">@UiHtml.Initials(name)</span>
+            <div><strong>@name</strong><small>@User.Identity?.Name</small></div>
+        </div>
+        <a class="mat-menu__item" role="menuitem" href="/Account/ChangePassword">@UiHtml.Icon("lock")<span>@L["Layout.ChangePassword"]</span></a>
+        @if (isExplorer)
+        {
+            <button type="button" class="mat-menu__item" role="menuitem" data-mf-shortcuts>@UiHtml.Icon("keyboard")<span>@L["Explorer.Keys.Title"]</span></button>
+        }
+        <div class="mat-menu__sep" role="separator"></div>
+        <form class="mat-menu__form" method="post" asp-page="/SetLanguage">
+            <input type="hidden" name="returnUrl" value="@returnUrl" />
+            @foreach (var (code, _, language) in MatFileCultures.Supported)
+            {
+                <button type="submit" class="mat-menu__item" role="menuitemradio" aria-checked="@(code == culture ? "true" : "false")" name="culture" value="@code" lang="@code">@UiHtml.Icon("globe")<span>@language</span>@UiHtml.Icon("check", "mat-menu__check")</button>
+            }
+        </form>
+        <div class="mat-menu__sep" role="separator"></div>
+        <form class="mat-menu__form" method="post" asp-page="/Logout">
+            <button type="submit" class="mat-menu__item mat-menu__item--danger" role="menuitem">@UiHtml.Icon("logout")<span>@L["Layout.Logout"]</span></button>
+        </form>
+    </div>
+
+    @if (TempData["Flash"] is string flash)
+    {
+        <div data-toast="@flash" data-tone="success" hidden></div>
+    }
+
+    @if (TempData["FlashError"] is string flashError)
+    {
+        <div data-toast="@flashError" data-tone="danger" hidden></div>
+    }
+
+    <script src="@UiAssets.Script" asp-append-version="true"></script>
+    <script src="~/js/shell.js" asp-append-version="true"></script>
     @await RenderSectionAsync("Scripts", required: false)
 </body>
 </html>

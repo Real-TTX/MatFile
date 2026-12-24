@@ -28,7 +28,8 @@ public static class RootManagementEndpoints
         bool IsEnabled,
         string? Icon,
         int SortOrder,
-        AccessRequest[]? Access);
+        AccessRequest[]? Access,
+        long? Id = null);
 
     /// <summary>Rechte einer Rolle auf diesem Speicherort.</summary>
     public record AccessRequest(
@@ -146,7 +147,7 @@ public static class RootManagementEndpoints
 
             try
             {
-                return await roots.BrowseAsync(type, request.Path, ToConnection(request), request.Password,
+                return await roots.BrowseAsync(request.Id, type, request.Path, ToConnection(request), request.Password,
                     path ?? string.Empty, cancellationToken);
             }
             catch (StorageException exception)
@@ -167,7 +168,7 @@ public static class RootManagementEndpoints
             }
 
             var result = await roots.TestConnectionAsync(
-                null, request.Name, type, request.Path ?? string.Empty, ToConnection(request), request.Password);
+                request.Id, request.Name, type, request.Path ?? string.Empty, ToConnection(request), request.Password);
 
             return result.Success
                 ? Results.Ok(new { ok = true })

@@ -11,7 +11,7 @@ One container, no cloud, no third-party services.
 
 </div>
 
-![The explorer with sidebar, folder tree and details pane](docs/images/explorer.png)
+![The explorer with storage locations, folder tree and details pane](docs/images/explorer.png)
 
 ---
 
@@ -35,11 +35,12 @@ and a user management that decides who may see and change what.
 
 **Using it**
 - **"All Locations"** as the root above every storage location – including free space
-- **Tabs** like in Windows Explorer: pin, reorder, middle-click to close
-- Sidebar with an **expandable folder tree** (per user, off by default) and a draggable width
-- Menu bar, right-click menu, multi-select, rubber-band selection, drag & drop
+- **Tabs** like in Windows Explorer: pin, middle-click to close
+- Storage locations as an **expandable folder tree** in the menu, favorites below it, draggable width
+- One command bar that shows what fits: upload and create, or the actions for the selection
+- Right-click menu, multi-select, rubber-band selection, drag & drop of files **and whole folders**
 - **Keyboard shortcuts** for everything that matters – **F1** shows the list
-- **Light and dark**, English and German, off-canvas layout on narrow screens
+- **Light and dark**, English and German, made for phones and tablets as well: tap opens, a long press selects
 
 **Files**
 - Upload (large files in chunks), download, **zip and unzip**
@@ -88,20 +89,20 @@ edited and saved right away.
 Read, write and execute for owner, group and others – on local paths, SFTP and FTP. Storage
 types without POSIX permissions simply hide the section.
 
-### Administration in one place
+### Administration
 
 | Users | Storage locations | Activity log |
 |---|---|---|
 | ![User management](docs/images/users.png) | ![Storage locations](docs/images/storage-locations.png) | ![Activity log](docs/images/activity-log.png) |
 
-Users, roles, storage locations, system settings and the activity log in a single window.
-Only the sections you hold a permission for are shown.
+Users, roles, storage locations, activity log and system settings, each as a list with search,
+filter and its own page to edit. Only the sections you hold a permission for are shown.
 
-### Light theme and narrow screens
+### Dark theme and phones
 
-| Light | Phone | Sidebar |
+| Dark | Phone | Menu |
 |---|---|---|
-| ![Light theme](docs/images/light-theme.png) | ![File list on a phone](docs/images/mobile.png) | ![Sidebar as an overlay](docs/images/mobile-sidebar.png) |
+| ![Dark theme with tiles](docs/images/dark-theme.png) | ![File list on a phone](docs/images/mobile.png) | ![Menu as a drawer](docs/images/mobile-sidebar.png) |
 
 ## Quick start
 
@@ -147,7 +148,7 @@ docker run -d --name matfile -p 2222:2222 -v matfile-data:/data \
   ghcr.io/real-ttx/matfile:latest
 ```
 
-At this point MatFile has no storage location yet – the sidebar says so and offers to add one.
+At this point MatFile has no storage location yet – the start page says so and offers to add one.
 Which brings us to the interesting case.
 
 ### 2. With the shares of your NAS
@@ -181,7 +182,7 @@ volumes:
   matfile-data:
 ```
 
-Then in the UI: *Administration → Storage locations → Add folder*, and enter the path
+Then in the UI: *Administration → Storage locations → Add storage location*, and enter the path
 **inside the container** – so `/storage/documents`, not `/volume1/documents`. Repeat per
 share, give each one a name, and assign the roles that may see it.
 
@@ -206,7 +207,7 @@ Worth knowing:
   write answers with "This storage location is read-only" instead of a server error.
 
 Remote shares (SMB, SFTP, FTP, WebDAV) need no mount at all: they are added in the UI under
-*Administration → Storage locations → Add connection*, with a connection test before saving.
+*Administration → Storage locations → Add storage location*, with a connection test before saving.
 
 ### 3. From source
 
@@ -214,6 +215,10 @@ Remote shares (SMB, SFTP, FTP, WebDAV) need no mount at all: they are added in t
 docker compose up -d --build                              # release build
 docker compose -f docker-compose.dev.yml up -d --build    # development stack
 ```
+
+The interface uses **MatUi**, the shared toolkit of the Mat apps, which comes from GitHub Packages. GitHub wants a
+token even for reading, so a build of your own needs `NUGET_AUTH_TOKEN` in the environment: a personal access token
+(classic) with `read:packages`. The ready-made images need nothing of the sort.
 
 ### Settings that matter
 
@@ -232,8 +237,8 @@ docker compose -f docker-compose.dev.yml up -d --build    # development stack
 
 ### After the first sign-in
 
-*Administration* in the menu bar opens the admin area with **users, roles, storage locations,
-system settings and the activity log**. For production, turn on **password change on first
+*Files* at the bottom of the menu switches to *Administration* with **users, roles, storage
+locations, the activity log and the system settings**. For production, turn on **password change on first
 sign-in** there – MatFile will then ask for a password of your own the first time.
 
 The **system settings** apply to everyone: minimum password length, session lifetime, failed
@@ -242,8 +247,8 @@ attempts until lockout, lockout duration, sign-in attempts per minute, maximum u
 `/data/config/matfile.json`; minimum length and lockout take effect immediately, cookie,
 session lifetime and rate limit after a container restart.
 
-The interface starts in English; the globe button at the bottom left (or *Settings →
-Language…*) switches to German – the choice stays with the user account.
+The interface starts in English; the user menu at the bottom left switches to German – the
+choice stays with the user account.
 
 ### The `/data` volume
 
@@ -274,8 +279,8 @@ contract lives next to it.
 | `GET` / `PUT /api/configure` | key or token | six settings of the system dialog: session lifetime, failed attempts until lockout, lockout duration, minimum password length, HTTPS-only cookie, maximum upload size. Same file, same limits; each change goes to the activity log with who made it |
 | `POST /api/actions/{id}` | key or token | `checkStorage` (checks every storage location now), `cancelJobs` (cancels every waiting and running job, 409 when there is none) |
 
-The links of the description are `/` (open MatFile), `/?admin=activity` (the activity log) and `/?admin=system` (all
-settings): `?admin=<users|roles|roots|system|activity>` opens the administration in that section. The roles are `admin`
+The links of the description are `/` (open MatFile), `/Admin/Activity` (the activity log) and `/Admin/System` (all
+settings). The older form `/?admin=<users|roles|roots|system|activity>` still leads to the right page. The roles are `admin`
 (the system role *Administrator*) and `user` (the system role *User*).
 
 **Sign-in through MatIdentity** is on when `MATIDENTITY_AUTHORITY` is set; without it nothing changes. Then `/Login`
@@ -304,7 +309,7 @@ logout address `https://<matfile>/signout-backchannel`.
 |---|---|---|
 | M0 | Skeleton, Docker, CI, versioning | ✅ |
 | M1 | Database, sign-in, roles, sessions, localisation | ✅ |
-| M2 | Design system, controls, management (users, roles, storage locations) | ✅ |
+| M2 | Interface on MatUi, management (users, roles, storage locations) | ✅ |
 | M3 | Storage abstraction, PathGuard, root management, listing API | ✅ |
 | M4 | Explorer: sidebar, tabs, navigation, multi-select, favourites, download | ✅ |
 | M5 | File operations, upload, zip/unzip, job queue with progress | ✅ |
@@ -327,7 +332,7 @@ docker compose -f docker-compose.dev.yml up -d --build
 docker compose -f docker-compose.dev.yml logs -f
 ```
 
-Locally without Docker:
+Locally without Docker (with `NUGET_AUTH_TOKEN` set, see above):
 
 ```bash
 dotnet run --project src/MatFile.Web
@@ -346,13 +351,13 @@ development stack keeps its storage locations:
 .\tests\run-all.ps1
 ```
 
-On top of that there are browser checks driving Playwright's headless shell (no npm involved) – details in
+On top of that there are browser checks in `tests/ui` driving Playwright's headless shell; the CI runs them on every push – details in
 [`tests/README.md`](tests/README.md) (German).
 
 ## How it is built
 
 - **ASP.NET Core 10** (Razor Pages + minimal API), **EF Core** with SQLite
-- The interface is **plain JavaScript** (ES modules) – no framework, no build step
+- The interface is **MatUi** (Razor package) plus **plain JavaScript** (ES modules) for the explorer – no framework, no build step
 - Storage providers behind one interface: `Local`, `Smb` (SMBLibrary), `Sftp` (SSH.NET),
   `Ftp` (FluentFTP), `WebDav`
 - Connections to remote servers go through a **pool** – reused instead of dialled per request

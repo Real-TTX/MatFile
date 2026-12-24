@@ -20,16 +20,14 @@ $admin = New-MatSession
 $r = Connect-Mat $BaseUrl $admin 'admin' $SeedPassword
 Add-Result "Administrator angemeldet" ($r.BaseResponse.ResponseUri.AbsolutePath -eq '/') $r.BaseResponse.ResponseUri.AbsolutePath
 
-# Der Explorer traegt die Verwaltung jetzt selbst - kein Adminbereich mehr
+# Die Verwaltung hat eigene Seiten; das Menue fuehrt vom Explorer dorthin
 $page = Invoke-WebRequest "$BaseUrl/" -WebSession $admin -UseBasicParsing
-Add-Result "Menueleiste mit Verwaltung" (
-    $page.Content -match 'mfx-menubar' -and $page.Content -match 'data-menu="settings"' -and
-    $page.Content -match 'data-menu="admin"') ""
-Add-Result "Rechte im Seitenkopf" (
-    $page.Content -match 'manageUsers: true' -and $page.Content -match 'manageRoles: true' -and
-    $page.Content -match 'manageSettings: true') ""
-$gone = Get-MatJson "$BaseUrl/Admin/Users" $admin
-Add-Result "Alte Adminseite entfernt" ($gone.Status -eq 404) "status=$($gone.Status)"
+Add-Result "Weg in die Verwaltung" ($page.Content -match 'href="/Admin/Users"') ""
+foreach ($path in 'Users', 'Users/Edit', 'Roles', 'Roles/Edit', 'Locations', 'Locations/Edit', 'Activity', 'System') {
+    $adminPage = Invoke-WebRequest "$BaseUrl/Admin/$path" -WebSession $admin -UseBasicParsing
+    Add-Result "Verwaltungsseite $path" (
+        [int]$adminPage.StatusCode -eq 200 -and $adminPage.BaseResponse.ResponseUri.AbsolutePath -eq "/Admin/$path") ""
+}
 
 # --- Benutzerliste --------------------------------------------------------
 $list = Get-MatJson "$BaseUrl/api/users" $admin
@@ -73,10 +71,13 @@ Add-Result "Neuer Benutzer braucht Kennwort" ($noPassword.Status -eq 400) "statu
 $tester = New-MatSession
 $r = Connect-Mat $BaseUrl $tester 'tester' $TesterPassword
 Add-Result "Testbenutzer angemeldet" ($r.BaseResponse.ResponseUri.AbsolutePath -eq '/') $r.BaseResponse.ResponseUri.AbsolutePath
-Add-Result "Keine Verwaltungsrechte in der Oberflaeche" (
-    $r.Content -match 'manageUsers: false' -and $r.Content -match 'manageRoles: false') ""
-Add-Result "Kein Speicherortmenue" ($r.Content -notmatch 'data-menu="locations"') ""
-Add-Result "Keine Verwaltung in der Menueleiste" ($r.Content -notmatch 'data-menu="admin"') ""
+Add-Result "Kein Weg in die Verwaltung" ($r.Content -notmatch 'href="/Admin') ""
+Add-Result "Kein Anlegen von Speicherorten" ($r.Content -match '"manageRoots":false') ""
+
+foreach ($path in 'Users', 'Users/Edit', 'Roles', 'Roles/Edit', 'Locations', 'Locations/Edit', 'Activity', 'System') {
+    $closed = Get-MatJson "$BaseUrl/Admin/$path" $tester
+    Add-Result "Verwaltungsseite $path gesperrt" ($closed.Status -eq 403) "status=$($closed.Status)"
+}
 
 $denied = Get-MatJson "$BaseUrl/api/users" $tester
 Add-Result "Benutzerverwaltung gesperrt" ($denied.Status -eq 403) "status=$($denied.Status)"
@@ -84,7 +85,6 @@ Add-Result "Benutzerverwaltung gesperrt" ($denied.Status -eq 403) "status=$($den
 $deniedRoles = Get-MatJson "$BaseUrl/api/roles" $tester
 Add-Result "Rollenverwaltung gesperrt" ($deniedRoles.Status -eq 403) "status=$($deniedRoles.Status)"
 
-Add-Result "Kein Recht auf Systemeinstellungen" ($r.Content -match 'manageSettings: false') ""
 $deniedSystem = Get-MatJson "$BaseUrl/api/system" $tester
 Add-Result "Systemeinstellungen gesperrt" ($deniedSystem.Status -eq 403) "status=$($deniedSystem.Status)"
 
@@ -255,11 +255,11 @@ Add-Result "Suche im Protokoll" ($byUser.Status -eq 200 -and $byUser.Data.total 
 $page = Invoke-WebRequest "$BaseUrl/" -WebSession $admin -UseBasicParsing
 $t = Get-MatToken $page.Content
 $r = Post-Form "$BaseUrl/SetLanguage" $admin "__RequestVerificationToken=$(Enc $t)&culture=de&returnUrl=$(Enc '/')"
-Add-Result "Oberflaeche auf Deutsch" ($r.Content -match '>Bearbeiten<' -and $r.Content -match 'Einstellungen') ""
+Add-Result "Oberflaeche auf Deutsch" ($r.Content -match '<html lang="de"' -and $r.Content -match '>Neuer Ordner<') ""
 
 $t = Get-MatToken $r.Content
 $r = Post-Form "$BaseUrl/SetLanguage" $admin "__RequestVerificationToken=$(Enc $t)&culture=en&returnUrl=$(Enc '/')"
-Add-Result "Zurueck auf Englisch" ($r.Content -match '>Edit<' -and $r.Content -match '>View<') ""
+Add-Result "Zurueck auf Englisch" ($r.Content -match '<html lang="en"' -and $r.Content -match '>New folder<') ""
 
 Write-Host ""
 $failed = @($results | Where-Object { -not $_.OK })

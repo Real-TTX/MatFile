@@ -1,0 +1,51 @@
+@page
+@model MatFile.Web.Pages.Admin.Roles.IndexModel
+@{
+    ViewData["Title"] = L["Admin.Roles"].Value;
+    ViewData["Crumbs"] = new List<(string, string?)> { (L["Admin.Title"].Value, null), (L["Admin.Roles"].Value, null) };
+}
+
+<div class="mat-list">
+    <partial name="_MatToolbar" model="Model.Toolbar" />
+
+    @if (Model.Items.Count == 0)
+    {
+        <partial name="_MatEmpty" model="@(new EmptyStateModel("shield", L["Role.Empty"].Value, L["List.ChangeTools"].Value, false, ResetUrl: Model.Toolbar.UrlReset()))" />
+    }
+    else
+    {
+        <mat-table caption="@L["Admin.Roles"]">
+            <thead>
+                <tr>
+                    <th scope="col">@L["Role.Name"]</th>
+                    <th scope="col">@L["Role.Permissions"]</th>
+                    <th scope="col" class="mat-num">@L["Role.UserCount"]</th>
+                </tr>
+            </thead>
+            <tbody>
+                @foreach (var role in Model.Items)
+                {
+                    <tr>
+                        <td class="mat-table__primary" data-label="@L["Role.Name"]">
+                            <div class="mat-table__name">
+                                <span>
+                                    <a href="/Admin/Roles/Edit?id=@role.Id">@role.Name</a>
+                                    @if (role.IsSystem) { <span class="mat-pill mat-pill--plain">@L["Role.System"]</span> }
+                                    @if (!string.IsNullOrEmpty(role.Description)) { <small>@role.Description</small> }
+                                </span>
+                            </div>
+                        </td>
+                        <td data-label="@L["Role.Permissions"]">@Model.PermissionText(role.Permissions)</td>
+                        <td data-label="@L["Role.UserCount"]" class="mat-num">@role.UserCount</td>
+                    </tr>
+                }
+            </tbody>
+        </mat-table>
+    }
+
+    <partial name="_MatPager" model="Model.Pager" />
+
+    <div class="mat-actions">
+        <a class="mat-btn mat-btn--primary" href="/Admin/Roles/Edit">@UiHtml.Icon("plus")<span>@L["Role.New.Title"]</span></a>
+    </div>
+</div>

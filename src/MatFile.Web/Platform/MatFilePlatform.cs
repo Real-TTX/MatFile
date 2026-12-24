@@ -95,13 +95,13 @@ public sealed class MatFilePlatform(SystemStatusService system, ILogger<MatFileP
         });
 
         o.LinkAction("open", T("MatFile öffnen", "Open MatFile"), "external", "/");
-        o.LinkAction("activity", T("Aktivitätsprotokoll", "Activity log"), "activity", "/?admin=activity");
+        o.LinkAction("activity", T("Aktivitätsprotokoll", "Activity log"), "activity", "/Admin/Activity");
         o.PostAction("checkStorage", T("Speicherorte prüfen", "Check storage locations"), "refresh");
         o.PostAction("cancelJobs", T("Alle Aufträge abbrechen", "Cancel all jobs"), "stop",
             T("Alle wartenden und laufenden Aufträge (Kopieren, Verschieben, Löschen, Packen) aller Benutzer abbrechen?",
                 "Cancel every waiting and running job (copy, move, delete, zip) of every user?"),
             danger: true);
-        o.LinkAction("openSettings", T("Alle Einstellungen", "All settings"), "settings", "/?admin=system");
+        o.LinkAction("openSettings", T("Alle Einstellungen", "All settings"), "settings", "/Admin/System");
 
         o.Role(UserService.IdentityAdminRole, T("Administrator", "Administrator"));
         o.Role(UserService.IdentityUserRole, T("Benutzer", "User"));

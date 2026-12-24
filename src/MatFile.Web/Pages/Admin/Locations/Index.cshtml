@@ -1,0 +1,60 @@
+@page
+@model MatFile.Web.Pages.Admin.Locations.IndexModel
+@{
+    ViewData["Title"] = L["Admin.Roots"].Value;
+    ViewData["Crumbs"] = new List<(string, string?)> { (L["Admin.Title"].Value, null), (L["Admin.Roots"].Value, null) };
+    var first = Model.Toolbar.Total == 0;
+}
+
+<div class="mat-list">
+    @if (!first)
+    {
+        <partial name="_MatToolbar" model="Model.Toolbar" />
+    }
+
+    @if (Model.Items.Count == 0)
+    {
+        <partial name="_MatEmpty" model="@(new EmptyStateModel("server", L[first ? "Root.EmptyFirst" : "Root.Empty"].Value, L[first ? "Root.EmptyFirstText" : "List.ChangeTools"].Value, first, "/Admin/Locations/Edit", L["Explorer.AddLocation"].Value, Model.Toolbar.UrlReset()))" />
+    }
+    else
+    {
+        <mat-table caption="@L["Admin.Roots"]">
+            <thead>
+                <tr>
+                    <th scope="col">@L["Root.Name"]</th>
+                    <th scope="col">@L["Root.Type"]</th>
+                    <th scope="col">@L["Root.Path"]</th>
+                    <th scope="col">@L["Root.Status"]</th>
+                    <th scope="col" class="mat-num mat-hide-sm">@L["Root.Roles"]</th>
+                </tr>
+            </thead>
+            <tbody>
+                @foreach (var root in Model.Items)
+                {
+                    <tr>
+                        <td class="mat-table__primary" data-label="@L["Root.Name"]">
+                            <div class="mat-table__name">@UiHtml.Icon(MatFile.Web.Pages.Admin.Locations.IndexModel.Icon(root.StorageType))<span><a href="/Admin/Locations/Edit?id=@root.Id">@root.Name</a></span></div>
+                        </td>
+                        <td data-label="@L["Root.Type"]">@Model.TypeName(root.StorageType)</td>
+                        <td data-label="@L["Root.Path"]" class="mat-mono mf-location-path">@(string.IsNullOrEmpty(root.BasePath) ? "/" : root.BasePath)</td>
+                        <td data-label="@L["Root.Status"]">
+                            @if (!root.IsEnabled) { <span class="mat-pill mat-pill--plain">@L["Root.Disabled"]</span> }
+                            else if (root.StorageType == StorageType.Local && !root.IsAvailable) { <span class="mat-pill mat-pill--error">@L["Root.Missing"]</span> }
+                            else { <span class="mat-pill mat-pill--ok">@L["User.Active"]</span> }
+                        </td>
+                        <td data-label="@L["Root.Roles"]" class="mat-num mat-hide-sm">@root.RoleCount</td>
+                    </tr>
+                }
+            </tbody>
+        </mat-table>
+    }
+
+    @if (!first)
+    {
+        <partial name="_MatPager" model="Model.Pager" />
+
+        <div class="mat-actions">
+            <a class="mat-btn mat-btn--primary" href="/Admin/Locations/Edit">@UiHtml.Icon("plus")<span>@L["Explorer.AddLocation"]</span></a>
+        </div>
+    }
+</div>

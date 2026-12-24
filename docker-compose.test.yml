@@ -8,6 +8,11 @@ name: matfile-test
 #   docker compose -f docker-compose.test.yml up -d --build
 #   .\tests\test-admin.ps1 -BaseUrl http://localhost:2223
 
+# Nur für den eigenen Bau: MatUi (Oberfläche) liegt in GitHub Packages, das ein Token mit read:packages verlangt.
+secrets:
+  nuget_auth_token:
+    environment: NUGET_AUTH_TOKEN
+
 services:
   matfile:
     image: matfile:dev
@@ -15,6 +20,7 @@ services:
     build:
       context: .
       dockerfile: docker/Dockerfile
+      secrets: [nuget_auth_token]
       args:
         MATFILE_VERSION: ${MATFILE_VERSION:-}
         INSTALL_MOUNT_TOOLS: "true"

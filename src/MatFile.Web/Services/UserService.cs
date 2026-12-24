@@ -341,6 +341,8 @@ public sealed class UserService
         };
     }
 
+    public Task<int> CountAsync() => _db.User.CountAsync();
+
     public Task<User?> GetAsync(long id)
         => _db.User.Include(u => u.UserRoles).FirstOrDefaultAsync(u => u.Id == id);
 

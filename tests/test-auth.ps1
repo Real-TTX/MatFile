@@ -63,7 +63,7 @@ Add-Result "Kennwort geaendert" ($r5.Content -match 'The password was changed') 
 
 # 6. Startseite jetzt erreichbar
 $r6 = Invoke-WebRequest "$BaseUrl/" -WebSession $session -UseBasicParsing
-Add-Result "Startseite erreichbar" ($r6.Content -match 'mfx-listing' -and $r6.Content -match '>Storage locations') ""
+Add-Result "Startseite erreichbar" ($r6.Content -match 'id="mf-content"' -and $r6.Content -match '>Storage locations') ""
 
 # 7. Sprache auf Deutsch umstellen
 $token = Get-Token $r6.Content

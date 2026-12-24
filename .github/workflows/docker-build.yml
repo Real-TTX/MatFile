@@ -16,6 +16,9 @@ jobs:
     permissions:
       contents: read
       packages: write
+    env:
+      # MatUi kommt aus GitHub Packages (nuget.config).
+      NUGET_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
     steps:
       - name: Checkout
@@ -73,12 +76,44 @@ jobs:
           dotnet build MatFile.slnx -c Release -p:MatFileVersion=${{ steps.version.outputs.version }}
           dotnet test MatFile.slnx -c Release --no-build --logger "trx;LogFileName=tests.trx"
 
+      - name: Oberfläche prüfen
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          node tests/js-check.mjs
+          node tests/text-check.mjs
+
+          pushd tests/ui
+          npm ci --no-audit --no-fund
+          npx playwright-core install --with-deps --only-shell chromium
+          popd
+
+          export MATFILE_DATA="$RUNNER_TEMP/matfile" STORAGE="$RUNNER_TEMP/speicher" SHOTS="$RUNNER_TEMP/bilder"
+          mkdir -p "$MATFILE_DATA" "$STORAGE" "$SHOTS"
+          echo "Beispiel" > "$STORAGE/liesmich.txt"
+
+          pushd src/MatFile.Web
+          ASPNETCORE_ENVIRONMENT=Development ASPNETCORE_URLS=http://localhost:2223 \
+            dotnet bin/Release/net10.0/MatFile.Web.dll > "$SHOTS/matfile.log" 2>&1 &
+          SERVER=$!
+          popd
+          trap 'kill $SERVER' EXIT
+          curl --retry 60 --retry-delay 1 --retry-connrefused -fsS http://localhost:2223/healthz
+
+          cd tests/ui
+          node pages.mjs --base http://localhost:2223 --shots "$SHOTS" &
+          PAGES=$!
+          node files.mjs --base http://localhost:2223 --storage "$STORAGE" --shots "$SHOTS"
+          wait $PAGES
+
       - name: Testergebnis sichern
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: testergebnis
-          path: '**/TestResults/*.trx'
+          path: |
+            **/TestResults/*.trx
+            ${{ runner.temp }}/bilder
           if-no-files-found: ignore
 
       - name: Buildx einrichten
@@ -99,6 +134,8 @@ jobs:
           file: docker/Dockerfile
           push: ${{ github.event_name != 'pull_request' }}
           tags: ${{ steps.version.outputs.tags }}
+          secrets: |
+            nuget_auth_token=${{ secrets.GITHUB_TOKEN }}
           build-args: |
             MATFILE_VERSION=${{ steps.version.outputs.version }}
           labels: |

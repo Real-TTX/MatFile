@@ -46,13 +46,7 @@ public sealed class StorageRootService
             return new SaveResult(false, _text["Root.Error.TypeNotSupported"]);
         }
 
-        var secret = password;
-
-        if (string.IsNullOrEmpty(secret) && id is { } rootId)
-        {
-            var stored = await _db.StorageRoot.AsNoTracking().FirstOrDefaultAsync(r => r.Id == rootId);
-            secret = _protector.Unprotect(stored?.SecretEncrypted);
-        }
+        var secret = await SecretForAsync(id, storageType, connection, password);
 
         var probe = new StorageRoot
         {
@@ -83,10 +77,37 @@ public sealed class StorageRootService
     }
 
     /// <summary>
+    /// Das Kennwort für Test und Ordnerauswahl: das eingegebene, sonst das hinterlegte - dieses aber nur, wenn Ziel und
+    /// Benutzername noch die gespeicherten sind. So geht ein hinterlegtes Kennwort nie an einen anderen Server.
+    /// </summary>
+    private async Task<string?> SecretForAsync(long? id, StorageType storageType, ConnectionSettings connection, string? password)
+    {
+        if (!string.IsNullOrEmpty(password) || id is not { } rootId)
+        {
+            return password;
+        }
+
+        var stored = await _db.StorageRoot.AsNoTracking().FirstOrDefaultAsync(r => r.Id == rootId);
+        if (stored is null || stored.StorageType != storageType)
+        {
+            return null;
+        }
+
+        var saved = ConnectionSettings.Parse(stored.SettingsJson);
+        var sameTarget = string.Equals(saved.Host, connection.Host, StringComparison.OrdinalIgnoreCase)
+                         && string.Equals(saved.Url ?? string.Empty, connection.Url ?? string.Empty, StringComparison.OrdinalIgnoreCase)
+                         && saved.EffectivePort(storageType) == connection.EffectivePort(storageType)
+                         && string.Equals(saved.Username ?? string.Empty, connection.Username ?? string.Empty, StringComparison.Ordinal);
+
+        return sameTarget ? _protector.Unprotect(stored.SecretEncrypted) : null;
+    }
+
+    /// <summary>
     /// Ordner einer noch nicht gespeicherten Verbindung auflisten - für die Auswahl
     /// im Dialog. Bei SMB ohne Freigabe kommen erst die Freigaben.
     /// </summary>
     public async Task<IResult> BrowseAsync(
+        long? id,
         StorageType storageType,
         string? basePath,
         ConnectionSettings connection,
@@ -107,7 +128,7 @@ public sealed class StorageRootService
             BasePath = storageType == StorageType.Local ? "/" : string.Empty
         };
 
-        var provider = _providers.Create(probe, connection, password);
+        var provider = _providers.Create(probe, connection, await SecretForAsync(id, storageType, connection, password));
 
         if (provider is SmbStorageProvider smb && string.IsNullOrWhiteSpace(connection.Share))
         {
@@ -199,6 +220,8 @@ public sealed class StorageRootService
             TotalCount = total
         };
     }
+
+    public Task<int> CountAsync() => _db.StorageRoot.CountAsync();
 
     public Task<StorageRoot?> GetAsync(long id)
         => _db.StorageRoot.Include(r => r.Access).FirstOrDefaultAsync(r => r.Id == id);

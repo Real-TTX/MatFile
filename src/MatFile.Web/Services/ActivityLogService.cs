@@ -92,6 +92,8 @@ public sealed class ActivityLogService
         return new ActivityPage(items, total, actions, roots);
     }
 
+    public Task<int> CountAsync(CancellationToken cancellationToken) => _db.ActivityLog.CountAsync(cancellationToken);
+
     /// <summary>Die letzten 20 Aktionen zu einem Eintrag. Wer das Protokoll nicht einsehen darf, sieht nur die eigenen.</summary>
     public Task<List<EntryActivity>> ForEntryAsync(long rootId, string path, long userId, bool seeAll)
     {

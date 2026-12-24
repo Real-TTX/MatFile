@@ -1,0 +1,11 @@
+@using System.Text.Json
+@{
+    // Alle Texte „Explorer.*“ für die Skripte, ohne den Vorsatz: t('NewFolder') ist Explorer.NewFolder.
+    const string prefix = "Explorer.";
+    var texts = L.GetAllStrings(includeParentCultures: true)
+        .Where(s => s.Name.StartsWith(prefix, StringComparison.Ordinal))
+        .DistinctBy(s => s.Name)
+        .ToDictionary(s => s.Name[prefix.Length..], s => s.Value);
+}
+@* „<“ schreibt der Serializer als \u003c, der Block kann sich also nicht selbst schließen. *@
+<script type="application/json" id="mf-texts">@Html.Raw(JsonSerializer.Serialize(texts))</script>

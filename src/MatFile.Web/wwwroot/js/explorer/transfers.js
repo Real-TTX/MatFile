@@ -1,182 +1,185 @@
-// Übertragungen: Uploads in Teilstücken und laufende Jobs mit Fortschritt.
-import { api, t, icon, errorKey } from './api.js';
-import { askConfirm, flash } from './dialogs.js';
+// Übertragungen: Uploads in Teilstücken und laufende Jobs mit Fortschritt, unten rechts in einer Karte.
+import { api, errorText } from './api.js';
+import { t, el, icon, iconButton, flash, openDialog } from '../ui.js';
 
 const CHUNK = 8 * 1024 * 1024;
 
-const panel = document.createElement('div');
-panel.className = 'mfx-transfers';
-panel.hidden = true;
+const list = el('ul', { class: 'mf-transfers__list' });
+const panel = el('section', { class: 'mf-transfers', 'aria-label': t('Transfers'), hidden: true },
+    el('header', { class: 'mf-transfers__head' },
+        icon('upload'),
+        el('h2', { text: t('Transfers') }),
+        iconButton('x', t('Close'), () => {
+            [...items].filter(([, item]) => !isActive(item)).forEach(([id]) => items.delete(id));
+            render();
+        }, { class: 'mat-btn--sm' })),
+    list);
 
-const head = document.createElement('div');
-head.className = 'mfx-transfers-head';
+document.body.append(panel);
 
-const title = document.createElement('span');
-title.textContent = t('Transfers');
-head.appendChild(title);
-
-const close = document.createElement('button');
-close.type = 'button';
-close.className = 'mfx-btn';
-close.title = t('Close');
-close.appendChild(icon('x', 14));
-close.addEventListener('click', () => {
-    items.clear();
-    render();
-});
-head.appendChild(close);
-
-const list = document.createElement('ul');
-list.className = 'mfx-transfer-list';
-
-panel.appendChild(head);
-panel.appendChild(list);
-document.body.appendChild(panel);
-
-/** id -> { label, percent, state, cancel } */
+/** id -> { label, detail, percent, state, cancel } */
 const items = new Map();
 let onFinished = () => { };
-let pollTimer = null;
+
+const isActive = item => item.state === 'running' || item.state === 'pending';
 
 function render() {
-    list.replaceChildren();
-
-    items.forEach((item, id) => {
-        const entry = document.createElement('li');
-        entry.className = 'mfx-transfer' + (item.state === 'failed' ? ' is-failed' : '');
-
-        const label = document.createElement('div');
-        label.className = 'mfx-transfer-label';
-
-        const name = document.createElement('span');
-        name.className = 'mfx-transfer-name';
-        name.textContent = item.label;
-        label.appendChild(name);
-
-        const info = document.createElement('span');
-        info.className = 'mfx-transfer-info';
-        info.textContent = item.state === 'running' || item.state === 'pending'
-            ? `${item.percent}%`
-            : t('State' + item.state.charAt(0).toUpperCase() + item.state.slice(1), item.state);
-        label.appendChild(info);
-
-        entry.appendChild(label);
-
-        const bar = document.createElement('div');
-        bar.className = 'mfx-progress';
-        const fill = document.createElement('div');
-        fill.className = 'mfx-progress-fill';
-        fill.style.width = `${item.percent}%`;
-        bar.appendChild(fill);
-        entry.appendChild(bar);
-
-        if (item.cancel && (item.state === 'running' || item.state === 'pending')) {
-            const cancel = document.createElement('button');
-            cancel.type = 'button';
-            cancel.className = 'mfx-btn mfx-transfer-cancel';
-            cancel.title = t('Cancel');
-            cancel.appendChild(icon('x', 14));
-            cancel.addEventListener('click', () => item.cancel());
-            entry.appendChild(cancel);
-        }
-
-        list.appendChild(entry);
-    });
+    list.replaceChildren(...[...items.values()].map(item => el('li', { class: 'mf-transfer' },
+        el('div', { class: 'mf-transfer__text' },
+            el('span', { class: 'mf-transfer__name', text: item.label }),
+            el('span', {
+                class: 'mf-transfer__info' + (item.state === 'failed' ? ' is-failed' : ''),
+                text: item.detail || (isActive(item) ? `${item.percent} %` : t('State' + item.state[0].toUpperCase() + item.state.slice(1)))
+            })),
+        item.cancel && isActive(item)
+            ? iconButton('x', t('Cancel'), item.cancel, { class: 'mat-btn--sm' })
+            : null,
+        el('div', {
+            class: 'mat-meter mat-meter--sm', role: 'progressbar', 'aria-label': item.label,
+            'aria-valuemin': 0, 'aria-valuemax': 100, 'aria-valuenow': item.percent
+        }, el('div', {
+            class: 'mat-meter__fill',
+            'data-tone': item.state === 'failed' ? 'error' : item.state === 'completed' ? 'ok' : null,
+            style: `--mat-meter: ${item.percent}%`
+        })))));
 
     panel.hidden = items.size === 0;
 }
 
 function set(id, values) {
-    const current = items.get(id) || { label: '', percent: 0, state: 'pending', cancel: null };
-    items.set(id, { ...current, ...values });
+    items.set(id, { label: '', detail: '', percent: 0, state: 'pending', cancel: null, ...items.get(id), ...values });
     render();
 }
 
-function done(id, delay) {
+/** Nimmt einen fertigen Eintrag nach einer Weile weg. */
+function removeLater(id, delay) {
     setTimeout(() => {
         items.delete(id);
         render();
-    }, delay || 2500);
+    }, delay);
 }
+
+// Solange noch hochgeladen wird, fragt der Browser vor dem Verlassen der Seite nach.
+window.addEventListener('beforeunload', event => {
+    if (uploading > 0) {
+        event.preventDefault();
+    }
+});
 
 // ---------------------------------------------------------------- Uploads
 
-/** Sagt, woran es lag - bei einer Größengrenze hilft „fehlgeschlagen" allein nicht weiter. */
-function uploadError(error, file) {
-    const code = error && error.code;
+let uploading = 0;
+let uploadNumber = 0;
 
-    if (code && code !== 'error') {
-        const text = t(errorKey(code), '');
-        if (text) {
-            return text;
-        }
-    }
+/** Fragt, was mit einer vorhandenen Datei geschehen soll. Liefert { overwrite, all }. */
+async function askOverwrite(name, more) {
+    const all = el('input', { type: 'checkbox' });
 
-    return t('UploadFailed').replace('{0}', file.name);
+    const answer = await openDialog({
+        title: t('Overwrite'),
+        icon: 'copy',
+        body: el('div', { class: 'mat-form' },
+            el('p', { text: t('OverwriteQuestion', name) }),
+            more ? el('label', { class: 'mat-check' }, all, el('span', { text: t('OverwriteAll') })) : null),
+        buttons: [
+            { label: t('Overwrite'), value: 'overwrite', kind: 'primary' },
+            { label: t('Skip'), value: null }
+        ]
+    });
+
+    return { overwrite: answer === 'overwrite', all: all.checked };
 }
 
-async function uploadFile(file, rootId, path) {
-    const id = `up-${file.name}-${Date.now()}-${Math.round(file.size)}`;
-    set(id, { label: file.name, percent: 0, state: 'running' });
+/**
+ * Lädt Dateien nacheinander hoch; `files` ist eine Liste aus { file, folder } mit dem Unterordner unter `path`.
+ * `folders` sind Ordner, die es dafür geben muss, die äußeren zuerst.
+ */
+export async function uploadFiles(files, folders, rootId, path) {
+    if (files.length === 0 && folders.length === 0) {
+        return;
+    }
 
-    let session;
+    const id = `upload-${++uploadNumber}`;
+    const total = files.reduce((sum, { file }) => sum + file.size, 0);
+    const many = files.length !== 1;
+    const target = folder => [path, folder].filter(Boolean).join('/');
+
+    let sent = 0;
+    let cancelled = false;
+    let changed = false;
+    let failed = 0;
+    let rule = null;
+
+    set(id, {
+        label: many ? t('UploadMany', files.length) : files[0].file.name,
+        state: 'running',
+        cancel: () => { cancelled = true; }
+    });
+
+    uploading++;
 
     try {
-        session = await api.uploadBegin(rootId, path, file.name, file.size, false);
-    } catch (error) {
-        if (error.status === 409) {
-            const overwrite = await askConfirm(t('Overwrite'), t('OverwriteQuestion').replace('{0}', file.name), t('Overwrite'), false);
-            if (!overwrite) {
-                items.delete(id);
-                render();
-                return false;
+        for (const folder of folders) {
+            const slash = folder.lastIndexOf('/');
+
+            try {
+                await api.createFolder(rootId, target(folder.slice(0, Math.max(0, slash))), folder.slice(slash + 1));
+                changed = true;
+            } catch (error) {
+                // Den Ordner gibt es schon - dann kommen die Dateien dort hinein.
+                if (error.status !== 409) {
+                    throw error;
+                }
+            }
+        }
+
+        for (const [index, { file, folder }] of files.entries()) {
+            if (cancelled) {
+                break;
             }
 
-            session = await api.uploadBegin(rootId, path, file.name, file.size, true);
-        } else {
-            set(id, { state: 'failed', percent: 100 });
-            done(id, 5000);
-            flash(uploadError(error, file), true);
-            return false;
+            const progress = received => set(id, {
+                percent: Math.round((sent + received) * 100 / Math.max(1, total)),
+                detail: many ? t('UploadProgress', index + 1, files.length) : ''
+            });
+
+            progress(0);
+
+            try {
+                const done = await uploadFile(file, rootId, target(folder), {
+                    progress,
+                    isCancelled: () => cancelled,
+                    conflict: async () => {
+                        if (rule === null) {
+                            const answer = await askOverwrite(file.name, index < files.length - 1);
+                            rule = answer.all ? answer.overwrite : null;
+                            return answer.overwrite;
+                        }
+
+                        return rule;
+                    }
+                });
+
+                changed ||= done;
+            } catch (error) {
+                failed++;
+                flash(errorText(error.code === 'error' ? null : error.code, t('UploadFailed', file.name)), true);
+            }
+
+            sent += file.size;
         }
-    }
 
-    let offset = session.received || 0;
-
-    try {
-        while (offset < file.size) {
-            const slice = file.slice(offset, Math.min(offset + CHUNK, file.size));
-            const result = await api.uploadChunk(session.uploadId, offset, slice);
-            offset = result.received;
-            set(id, { percent: Math.round(offset * 100 / Math.max(1, file.size)) });
-        }
-
-        await api.uploadFinish(session.uploadId);
-        set(id, { percent: 100, state: 'completed' });
-        done(id);
-        return true;
+        set(id, {
+            percent: 100,
+            detail: '',
+            state: cancelled ? 'cancelled' : failed > 0 ? 'failed' : 'completed'
+        });
     } catch (error) {
-        set(id, { state: 'failed' });
-        done(id, 5000);
-        flash(t('UploadFailed').replace('{0}', file.name), true);
-
-        try {
-            await api.uploadAbort(session.uploadId);
-        } catch (ignored) {
-            // Aufräumen ist Nebensache.
-        }
-
-        return false;
-    }
-}
-
-/** Lädt mehrere Dateien nacheinander hoch. */
-export async function uploadFiles(files, rootId, path) {
-    let changed = false;
-
-    for (const file of files) {
-        const ok = await uploadFile(file, rootId, path);
-        changed = changed || ok;
+        set(id, { state: 'failed', detail: '' });
+        flash(errorText(error.code), true);
+    } finally {
+        uploading--;
+        removeLater(id, failed > 0 ? 6000 : 2500);
     }
 
     if (changed) {
@@ -184,80 +187,168 @@ export async function uploadFiles(files, rootId, path) {
     }
 }
 
-// ---------------------------------------------------------------- Jobs
+/** Eine Datei in Teilstücken. Liefert false, wenn sie übersprungen oder abgebrochen wurde. */
+async function uploadFile(file, rootId, path, { progress, isCancelled, conflict }) {
+    let session;
 
-const jobLabels = {
-    Copy: 'JobCopy',
-    Move: 'JobMove',
-    Delete: 'JobDelete',
-    Zip: 'JobZip',
-    Unzip: 'JobUnzip',
-    Upload: 'JobUpload'
-};
+    try {
+        session = await api.uploadBegin(rootId, path, file.name, file.size, false);
+    } catch (error) {
+        if (error.status !== 409) {
+            throw error;
+        }
 
-/** Nimmt einen frisch angelegten Job in die Anzeige auf und startet die Abfrage. */
-export function trackJob(job) {
-    const id = `job-${job.token}`;
+        if (!await conflict()) {
+            return false;
+        }
 
-    set(id, {
-        label: t(jobLabels[job.jobType] || 'JobCopy'),
-        percent: job.progress || 0,
-        state: 'pending',
-        cancel: () => api.cancelJob(job.token).catch(() => { })
-    });
-
-    startPolling();
-}
-
-function startPolling() {
-    if (pollTimer) {
-        return;
+        session = await api.uploadBegin(rootId, path, file.name, file.size, true);
     }
 
-    pollTimer = setInterval(async () => {
-        let jobs;
+    try {
+        let offset = session.received || 0;
 
-        try {
-            jobs = await api.jobs();
-        } catch (error) {
+        while (offset < file.size) {
+            if (isCancelled()) {
+                await api.uploadAbort(session.uploadId).catch(() => { });
+                return false;
+            }
+
+            const result = await api.uploadChunk(session.uploadId, offset, file.slice(offset, offset + CHUNK));
+            offset = result.received;
+            progress(offset);
+        }
+
+        await api.uploadFinish(session.uploadId);
+        return true;
+    } catch (error) {
+        await api.uploadAbort(session.uploadId).catch(() => { });
+        throw error;
+    }
+}
+
+/** Dateien aus einer Dateiauswahl; bei einem Ordner steckt der Weg in webkitRelativePath. */
+export function fromInput(fileList) {
+    const files = [...fileList].map(file => ({
+        file,
+        folder: (file.webkitRelativePath || '').split('/').slice(0, -1).join('/')
+    }));
+
+    return { files, folders: foldersOf(files.map(item => item.folder)) };
+}
+
+/** Alle Ordner samt ihren Eltern, die äußeren zuerst. */
+function foldersOf(paths) {
+    const folders = new Set();
+
+    paths.filter(Boolean).forEach(path => path.split('/')
+        .forEach((segment, index, segments) => folders.add(segments.slice(0, index + 1).join('/'))));
+
+    return [...folders].sort((a, b) => a.split('/').length - b.split('/').length);
+}
+
+/** Dateien und Ordner aus einem Ablegen (Drag & Drop). Muss sofort im Ereignis aufgerufen werden. */
+export async function fromDrop(dataTransfer) {
+    const entries = [...dataTransfer.items].map(item => item.webkitGetAsEntry?.()).filter(Boolean);
+
+    if (entries.length === 0) {
+        return { files: [...dataTransfer.files].map(file => ({ file, folder: '' })), folders: [] };
+    }
+
+    const files = [];
+    const folders = [];
+
+    const walk = async (entry, folder) => {
+        if (entry.isFile) {
+            files.push({ file: await new Promise((resolve, reject) => entry.file(resolve, reject)), folder });
             return;
         }
 
-        let active = false;
-        let finished = false;
+        const own = [folder, entry.name].filter(Boolean).join('/');
+        folders.push(own);
+        const reader = entry.createReader();
 
-        jobs.forEach(job => {
-            const id = `job-${job.token}`;
-            if (!items.has(id)) {
+        // Der Browser liefert höchstens 100 Einträge auf einmal.
+        for (; ;) {
+            const batch = await new Promise((resolve, reject) => reader.readEntries(resolve, reject));
+
+            if (batch.length === 0) {
                 return;
             }
 
-            const state = job.status.toLowerCase();
-
-            if (state === 'pending' || state === 'running') {
-                active = true;
-                set(id, { percent: job.progress, state });
-                return;
+            for (const child of batch) {
+                await walk(child, own);
             }
+        }
+    };
 
-            set(id, { percent: 100, state: state === 'completed' ? 'completed' : state });
-            done(id, state === 'completed' ? 1500 : 5000);
-            finished = true;
+    for (const entry of entries) {
+        await walk(entry, '');
+    }
 
-            if (state === 'failed') {
-                flash(t('JobFailed').replace('{0}', t(errorKey(job.error), job.error || '')), true);
-            }
-        });
+    return { files, folders };
+}
 
-        if (finished) {
-            onFinished();
+// ---------------------------------------------------------------- Jobs
+
+let pollTimer = null;
+
+/** Nimmt einen frisch angelegten Job in die Anzeige auf und startet die Abfrage. */
+export function trackJob(job) {
+    set(`job-${job.token}`, {
+        label: t('Job' + job.jobType),
+        percent: job.progress || 0,
+        cancel: () => api.cancelJob(job.token).catch(() => { })
+    });
+
+    pollTimer ??= setInterval(poll, 1000);
+}
+
+async function poll() {
+    let jobs;
+
+    try {
+        jobs = await api.jobs();
+    } catch {
+        return;
+    }
+
+    let active = false;
+    let finished = false;
+
+    jobs.forEach(job => {
+        const id = `job-${job.token}`;
+        const item = items.get(id);
+
+        if (!item || !isActive(item)) {
+            return;
         }
 
-        if (!active) {
-            clearInterval(pollTimer);
-            pollTimer = null;
+        const status = job.status.toLowerCase();
+
+        if (status === 'pending' || status === 'running') {
+            active = true;
+            set(id, { percent: job.progress, state: status });
+            return;
         }
-    }, 1000);
+
+        set(id, { percent: 100, state: status });
+        removeLater(id, status === 'completed' ? 1500 : 6000);
+        finished = true;
+
+        if (status === 'failed') {
+            flash(t('JobFailed', errorText(job.error, job.error || '')), true);
+        }
+    });
+
+    if (!active) {
+        clearInterval(pollTimer);
+        pollTimer = null;
+    }
+
+    if (finished) {
+        onFinished();
+    }
 }
 
 /** Wird aufgerufen, sobald sich am Speicherort etwas geändert hat. */

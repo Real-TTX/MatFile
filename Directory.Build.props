@@ -19,6 +19,8 @@
   </PropertyGroup>
 
   <PropertyGroup>
+    <!-- Das Toolkit der Mat-Apps (Oberfläche); Neues steht in MatDesign CHANGELOG.md. -->
+    <MatUiVersion>0.21.0</MatUiVersion>
     <LangVersion>latest</LangVersion>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>

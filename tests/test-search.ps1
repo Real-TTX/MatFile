@@ -168,7 +168,7 @@ Add-Result "Ohne Anmeldung gesperrt" ($anonSearch.Status -eq 401) "status=$($ano
 
 # --- Oberflaeche ----------------------------------------------------------
 $page = Invoke-WebRequest "$BaseUrl/" -WebSession $admin -UseBasicParsing
-Add-Result "Suchknopf in der Leiste" ($page.Content -match 'id="mfx-search-go"') ""
+Add-Result "Explorer geladen" ($page.Content -match 'id="mf-content"') ""
 Add-Result "Suchmodul geladen" ((Invoke-WebRequest "$BaseUrl/js/explorer/search.js" -UseBasicParsing).StatusCode -eq 200) ""
 
 Write-Host ""

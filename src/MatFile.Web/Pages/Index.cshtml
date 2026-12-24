@@ -1,201 +1,78 @@
 @page
 @model IndexModel
-@using System.Globalization
+@using System.Text.Json
 @{
-    ViewData["Title"] = "Explorer";
-    ViewData["Layout"] = "full";
-
-    var displayName = User.GetDisplayName();
-    var initials = new string(displayName
-        .Split(' ', StringSplitOptions.RemoveEmptyEntries)
-        .Take(2)
-        .Select(part => part[0])
-        .ToArray()).ToUpperInvariant();
-    var currentCulture = CultureInfo.CurrentUICulture.TwoLetterISOLanguageName;
+    ViewData["Title"] = "MatFile";
+    ViewData["Area"] = "files";
 }
 
 @section Head {
     <link rel="stylesheet" href="~/css/explorer.css" asp-append-version="true" />
 }
 
-<div class="mfx" id="mfx">
-    <aside class="mfx-sidebar" id="mfx-sidebar" aria-label="@L["Explorer.Sidebar"]">
-        @* Breite ziehen: mit der Maus am Rand oder mit den Pfeiltasten. *@
-        <div class="mfx-sidebar-resizer" id="mfx-sidebar-resizer" role="separator"
-             aria-orientation="vertical" aria-label="@L["Explorer.SidebarWidth"]" tabindex="0"></div>
-
-        <div class="mfx-side-scroll">
-        @* Alle Speicherorte auf einen Blick - so wie "Dieser PC" im Windows-Explorer. *@
-        <button type="button" class="mfx-side-item mfx-side-overview" id="mfx-overview">
-            <span class="mfx-side-icon"><mf-icon name="hard" size="16" /></span>
-            <span class="mfx-side-label">@L["Explorer.AllLocations"]</span>
-        </button>
-
-        @* Ordner und Verbindungen stehen zusammen - der Typ steckt im Symbol. *@
-        <section class="mfx-side-group" id="mfx-roots-group" hidden>
-            <h2>@L["Explorer.Roots"]</h2>
-            <ul class="mfx-side-list" id="mfx-roots"></ul>
-        </section>
-
-        <section class="mfx-side-group" id="mfx-bookmarks-group" hidden>
-            <h2>@L["Explorer.Bookmarks"]</h2>
-            <ul class="mfx-side-list" id="mfx-bookmarks"></ul>
-        </section>
-
-        @* Ohne jeden Speicherort bleibt nur dieser Weg - die Blöcke selbst sind dann leer. *@
-        @if (User.HasPermission(Permission.ManageRoots))
-        {
-            <button type="button" class="mfx-side-first" id="mfx-side-first" hidden>
-                <mf-icon name="plus" />@L["Explorer.AddLocation"]
-            </button>
-        }
-        </div>
-
-        @* Konto, Erscheinungsbild, Sprache und Abmelden - unten links. *@
-        <footer class="mfx-side-foot">
-            <a class="mfx-account" asp-page="/Account/ChangePassword" title="@L["Layout.ChangePassword"]">
-                <span class="mfx-avatar">@initials</span>
-                <span class="mfx-account-text">
-                    <span class="mfx-account-name">@displayName</span>
-                    <span class="mfx-account-login">@User.Identity!.Name</span>
-                </span>
-            </a>
-
-            <div class="mfx-side-tools">
-                <partial name="_ThemeToggle" />
-                <partial name="_LanguageDialog" />
-
-                <span class="mf-spacer"></span>
-
-                <form method="post" asp-page="/Logout" class="mf-inline-form">
-                    <button type="submit" class="mfx-btn" title="@L["Layout.Logout"]"
-                            aria-label="@L["Layout.Logout"]">
-                        <mf-icon name="log-out" />
-                    </button>
-                </form>
-            </div>
-
-            <div class="mfx-side-version" id="mfx-version"
-                 title="@AppInfo.ProductName @Model.Version (@Model.Channel)">
-                <span class="mfx-version-name">@AppInfo.ProductName</span>
-                <span class="mfx-version-number">@Model.Version</span>
-                @if (Model.Channel != "Release")
+@section Nav {
+    <nav class="mat-nav__scroll" aria-label="@L["Shell.Files"]" id="mf-nav">
+        <ul class="mat-nav__list">
+            <li><button type="button" class="mat-nav__item mat-nav__item--primary" id="mf-new" data-menu-toggle="mf-new-menu" aria-haspopup="menu" aria-expanded="false">@UiHtml.Icon("plus")<span>@L["Common.New"]</span></button></li>
+            <li><button type="button" class="mat-nav__item" id="mf-overview">@UiHtml.Icon("hard-drive")<span>@L["Explorer.AllLocations"]</span></button></li>
+            <li class="mat-nav__group mat-nav__group--action" id="mf-roots-title">
+                <span class="mat-nav__group-title">@L["Explorer.Roots"]</span>
+                @if (Model.CanManageRoots)
                 {
-                    <span class="mfx-version-channel">@Model.Channel</span>
+                    <a class="mat-nav__group-action" href="/Admin/Locations/Edit?returnUrl=%2F" aria-label="@L["Explorer.AddLocation"]" data-tip="@L["Explorer.AddLocation"]" data-tip-align="end">@UiHtml.Icon("plus")</a>
                 }
-            </div>
-        </footer>
-    </aside>
-
-    <div class="mfx-backdrop" id="mfx-backdrop" hidden></div>
-
-    <div class="mfx-main">
-        @* Menüleiste über den Tabs, wie im Datei-Explorer. *@
-        <nav class="mfx-menubar" id="mfx-menubar" aria-label="@L["Explorer.MenuBar"]">
-            <button type="button" class="mfx-menubar-item" data-menu="file">@L["Explorer.MenuFile"]</button>
-            <button type="button" class="mfx-menubar-item" data-menu="edit">@L["Explorer.MenuEdit"]</button>
-            <button type="button" class="mfx-menubar-item" data-menu="view">@L["Explorer.MenuView"]</button>
-            @if (User.HasPermission(Permission.ManageRoots))
-            {
-                <button type="button" class="mfx-menubar-item" data-menu="locations">@L["Admin.Roots"]</button>
-            }
-            <button type="button" class="mfx-menubar-item" data-menu="settings">@L["Explorer.MenuSettings"]</button>
-            @* Verwaltung an einer Stelle statt verteilt in den Menüs. *@
-            @if (User.HasPermission(Permission.ManageUsers) || User.HasPermission(Permission.ManageRoles)
-                 || User.HasPermission(Permission.ManageRoots) || User.HasPermission(Permission.ManageSettings)
-                 || User.HasPermission(Permission.ViewActivityLog))
-            {
-                <button type="button" class="mfx-menubar-item" data-menu="admin">@L["Admin.Title"]</button>
-            }
-        </nav>
-
-        <div class="mfx-tabbar" id="mfx-tabs" role="tablist"></div>
-
-        <div class="mfx-toolbar">
-            <button type="button" class="mfx-btn mfx-only-mobile" id="mfx-sidebar-toggle"
-                    title="@L["Explorer.Sidebar"]" aria-label="@L["Explorer.Sidebar"]">
-                <mf-icon name="folder" />
-            </button>
-
-            <button type="button" class="mfx-btn" id="mfx-back" title="@L["Explorer.Back"]" aria-label="@L["Explorer.Back"]">
-                <mf-icon name="chevron-left" />
-            </button>
-            <button type="button" class="mfx-btn" id="mfx-forward" title="@L["Explorer.Forward"]" aria-label="@L["Explorer.Forward"]">
-                <mf-icon name="chevron-right" />
-            </button>
-            <button type="button" class="mfx-btn" id="mfx-up" title="@L["Explorer.Up"]" aria-label="@L["Explorer.Up"]">
-                <mf-icon name="arrow-left" class="mfx-rotate" />
-            </button>
-            <button type="button" class="mfx-btn" id="mfx-refresh" title="@L["Explorer.Refresh"]" aria-label="@L["Explorer.Refresh"]">
-                <mf-icon name="refresh" />
-            </button>
-            <button type="button" class="mfx-btn" id="mfx-upload" title="@L["Explorer.Upload"]" aria-label="@L["Explorer.Upload"]">
-                <mf-icon name="upload" />
-            </button>
-            <button type="button" class="mfx-btn" id="mfx-newfolder" title="@L["Explorer.NewFolder"]" aria-label="@L["Explorer.NewFolder"]">
-                <mf-icon name="folder-plus" />
-            </button>
-            <button type="button" class="mfx-btn" id="mfx-newfile" title="@L["Explorer.NewFile"]" aria-label="@L["Explorer.NewFile"]">
-                <mf-icon name="file-plus" />
-            </button>
-
-            <nav class="mfx-breadcrumb" id="mfx-breadcrumb" aria-label="@L["Explorer.Path"]"></nav>
-
-            @* Tippen filtert den Ordner, Enter oder der Knopf sucht in allen Unterordnern. *@
-            <div class="mfx-search">
-                <mf-icon name="search" />
-                <input type="search" id="mfx-search" placeholder="@L["Explorer.SearchPlaceholder"]"
-                       aria-label="@L["Explorer.Search"]" />
-                <button type="button" class="mfx-search-go" id="mfx-search-go"
-                        title="@L["Explorer.SearchRecursive"]" aria-label="@L["Explorer.SearchRecursive"]">
-                    <mf-icon name="search-deep" />
-                </button>
-            </div>
-
-            @* Versteckte Dateien tragen überall dasselbe Auge. *@
-            <button type="button" class="mfx-btn" id="mfx-hidden" title="@L["Explorer.ShowHidden"]"
-                    aria-pressed="false" aria-label="@L["Explorer.ShowHidden"]">
-                <mf-icon name="eye" />
-            </button>
-            <button type="button" class="mfx-btn" id="mfx-view" title="@L["Explorer.ViewGrid"]"
-                    aria-label="@L["Explorer.ViewGrid"]">
-                <mf-icon name="folder" />
-            </button>
-            <button type="button" class="mfx-btn" id="mfx-details-toggle" title="@L["Explorer.Details"]"
-                    aria-pressed="false" aria-label="@L["Explorer.Details"]">
-                <mf-icon name="info" />
-            </button>
-            @if (User.HasPermission(Permission.ManageRoots))
-            {
-                <button type="button" class="mfx-btn" id="mfx-more" title="@L["Explorer.More"]"
-                        aria-label="@L["Explorer.More"]">
-                    <mf-icon name="settings" />
-                </button>
-            }
+            </li>
+        </ul>
+        <div id="mf-tree"></div>
+        <div id="mf-bookmarks" hidden>
+            <ul class="mat-nav__list">
+                <li class="mat-nav__group">@L["Explorer.Bookmarks"]</li>
+            </ul>
+            <ul class="mat-nav__list" id="mf-bookmark-list"></ul>
         </div>
+    </nav>
+}
 
-        <div class="mfx-body">
-            <div class="mfx-listing" id="mfx-listing" tabindex="0" role="grid" aria-label="Explorer"></div>
-            <aside class="mfx-details" id="mfx-details" hidden aria-label="@L["Explorer.Details"]"></aside>
-        </div>
+@section Topbar {
+    <header class="mat-topbar mat-topbar--tabs">
+        <button type="button" class="mat-burger" data-nav-toggle aria-label="@L["Shell.OpenMenu"]" aria-controls="mat-nav" aria-expanded="false">@UiHtml.Icon("menu")</button>
+        <button type="button" class="mat-btn mat-btn--ghost mat-btn--icon mat-topbar__fold" data-nav-fold aria-label="@L["Explorer.Sidebar"]" aria-controls="mat-nav" aria-expanded="true" data-tip="@L["Explorer.Sidebar"]">@UiHtml.Icon("sidebar")</button>
+        <div class="mat-worktabs" role="tablist" aria-label="@L["Explorer.Tabs"]" id="mf-tabs" data-worktabs></div>
+        <button type="button" class="mat-btn mat-btn--ghost mat-btn--icon" id="mf-new-tab" aria-label="@L["Explorer.NewTab"]" data-tip="@L["Explorer.NewTab"]">@UiHtml.Icon("plus")</button>
+    </header>
+}
 
-        <div class="mfx-status" id="mfx-status"></div>
+@if (Model.CanExplore)
+{
+    <div class="mf-path" id="mf-path"></div>
+    <div class="mf-body">
+        <section class="mat-card mf-files" id="mf-files" aria-label="@L["Shell.Files"]">
+            <div class="mf-bar" id="mf-bar" role="toolbar" aria-label="@L["Explorer.Actions"]"></div>
+            <div class="mf-content" id="mf-content" tabindex="0"></div>
+            <div class="mf-status" id="mf-status" role="status"></div>
+        </section>
+        <aside class="mat-card mf-details" id="mf-details" aria-label="@L["Explorer.Details"]" hidden></aside>
     </div>
+}
+else
+{
+    <div class="mat-empty">
+        <span class="mat-empty__icon">@UiHtml.Icon("lock")</span>
+        <div class="mat-empty__title">@L["Error.ForbiddenTitle"]</div>
+        <p>@L["Explorer.NoExplorerAccess"]</p>
+    </div>
+}
+
+<div class="mat-menu" id="mf-new-menu" role="menu" aria-label="@L["Common.New"]" hidden>
+    <button type="button" class="mat-menu__item" role="menuitem" data-mf-new="upload">@UiHtml.Icon("upload")<span>@L["Explorer.UploadFiles"]</span></button>
+    <button type="button" class="mat-menu__item" role="menuitem" data-mf-new="upload-folder">@UiHtml.Icon("folder-upload")<span>@L["Explorer.UploadFolder"]</span></button>
+    <div class="mat-menu__sep" role="separator"></div>
+    <button type="button" class="mat-menu__item" role="menuitem" data-mf-new="folder">@UiHtml.Icon("folder-plus")<span>@L["Explorer.NewFolder"]</span></button>
+    <button type="button" class="mat-menu__item" role="menuitem" data-mf-new="file">@UiHtml.Icon("file-plus")<span>@L["Explorer.NewFile"]</span></button>
 </div>
 
-<ul class="mfx-menu" id="mfx-menu" role="menu" hidden></ul>
-
 @section Scripts {
-    <script>
-        window.matfileText = @Html.Raw(Model.TextBundleJson);
-        window.matfileCan = {
-            useExplorer: @(User.HasPermission(Permission.UseExplorer) ? "true" : "false"),
-            manageRoots: @(User.HasPermission(Permission.ManageRoots) ? "true" : "false"),
-            manageUsers: @(User.HasPermission(Permission.ManageUsers) ? "true" : "false"),
-            manageRoles: @(User.HasPermission(Permission.ManageRoles) ? "true" : "false"),
-            manageSettings: @(User.HasPermission(Permission.ManageSettings) ? "true" : "false"),
-            viewActivityLog: @(User.HasPermission(Permission.ViewActivityLog) ? "true" : "false")
-        };
-    </script>
+    <partial name="_ClientTexts" />
+    <script type="application/json" id="mf-rights">@Html.Raw(JsonSerializer.Serialize(new { explore = Model.CanExplore, manageRoots = Model.CanManageRoots }))</script>
     <script type="module" src="~/js/explorer/explorer.js" asp-append-version="true"></script>
 }

@@ -1,0 +1,45 @@
+@page
+@model MatFile.Web.Pages.Admin.Roles.EditModel
+@{
+    ViewData["Title"] = Model.Heading;
+    ViewData["Crumbs"] = new List<(string, string?)> { (L["Admin.Title"].Value, null), (L["Admin.Roles"].Value, "/Admin/Roles"), (Model.Heading, null) };
+    ViewData["Width"] = "narrow";
+}
+
+<form class="mat-form" method="post" novalidate>
+    <partial name="_MatFormSummary" model="ViewData.ModelState" />
+
+    @if (Model.IsSystem)
+    {
+        <div class="mat-alert mat-alert--info" role="status">
+            @UiHtml.Icon("info")
+            <div class="mat-alert__body">@L["Role.SystemHint"]</div>
+        </div>
+    }
+
+    <div class="mat-card">
+        <div class="mat-card__body mat-form">
+            <mat-field name="Name" label="@L["Role.Name"]" value="@Model.Name" required disabled="@Model.IsSystem" autocomplete="off" msg-required="@L["Role.Error.NameRequired"]" />
+            <mat-field name="Description" label="@L["Role.Description"]" value="@Model.Description" optional autocomplete="off" />
+        </div>
+    </div>
+
+    <div class="mat-card">
+        <div class="mat-card__head">@UiHtml.Icon("key")<h2 class="mat-card__title">@L["Role.Permissions"]</h2></div>
+        <div class="mat-card__body">
+            <fieldset class="mat-fieldset mf-choices" disabled="@Model.IsSystem">
+                <legend class="mat-sr-only">@L["Role.Permissions"]</legend>
+                @foreach (var permission in Model.Permissions)
+                {
+                    <label class="mat-choice">
+                        <input type="checkbox" name="Granted" value="@permission" checked="@Model.Granted.Contains(permission)" />
+                        <span><strong>@Model.PermissionLabel(permission)</strong></span>
+                    </label>
+                }
+            </fieldset>
+        </div>
+    </div>
+
+    <mat-buttons save="@L["Common.Save"]" back="/Admin/Roles" back-label="@L["Common.Back"]"
+                 delete-handler="@(Model.IsNew || Model.IsSystem ? null : "Delete")" delete-confirm="@L["Role.DeleteQuestion", Model.Heading]" />
+</form>

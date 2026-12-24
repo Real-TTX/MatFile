@@ -1,89 +1,44 @@
-// Vorschau als Vollbild-Overlay: Bild, Video, Audio, PDF und Text.
+// Vorschau über die ganze Seite: Bild, Video, Audio, PDF und Text.
 // Textdateien lassen sich hier auch bearbeiten - mit Syntaxhervorhebung.
-import { api, t, formatSize, icon, errorKey } from './api.js';
-import { askConfirm, flash } from './dialogs.js';
+import { api, formatSize, errorText } from './api.js';
+import { t, el, icon, iconButton, flash, askConfirm } from '../ui.js';
+import { fileIcon } from './files.js';
 import { createEditor } from './editor.js';
 
 let context = null;
+let origin = null;
 
 /** Zustand der geöffneten Textdatei. */
-const text = {
-    editor: null,
-    loaded: '',
-    modified: null,
-    editable: false,
-    editing: false,
-    dirty: false
-};
+const text = { editor: null, loaded: '', modified: null, editable: false, editing: false, dirty: false };
 
-const overlay = document.createElement('div');
-overlay.className = 'mfx-preview';
-overlay.hidden = true;
+const labelButton = (name, label, kind, onclick) => el('button', {
+    type: 'button', class: `mat-btn mat-btn--${kind} mat-btn--sm`, onclick
+}, icon(name), el('span', { text: label }));
 
-const bar = document.createElement('div');
-bar.className = 'mfx-preview-bar';
+const symbol = el('span', { class: 'mf-preview__icon' });
+const title = el('h2', { class: 'mf-preview__title', id: 'mf-preview-title' });
+const counter = el('span', { class: 'mf-preview__counter' });
+const saveButton = labelButton('save', t('Save'), 'primary', () => save());
+const revertButton = labelButton('undo', t('Revert'), 'ghost', () => revert());
+const editButton = labelButton('edit', t('Edit'), 'ghost', () => startEditing());
 
-const title = document.createElement('span');
-title.className = 'mfx-preview-title';
-bar.appendChild(title);
+const downloadButton = iconButton('download', t('Download'), () => {
+    window.location.href = api.downloadUrl(context.rootId, current().path);
+}, { 'data-tip-align': 'end' });
 
-const counter = document.createElement('span');
-counter.className = 'mfx-preview-counter';
-bar.appendChild(counter);
+const closeButton = iconButton('x', t('Close'), () => close(), { 'data-tip-align': 'end' });
+const stage = el('div', { class: 'mf-preview__stage' });
+const previous = iconButton('chevron-left', t('PreviousFile'), () => step(-1), { class: 'mf-preview__nav mf-preview__nav--prev' });
+const next = iconButton('chevron-right', t('NextFile'), () => step(1), { class: 'mf-preview__nav mf-preview__nav--next', 'data-tip-align': 'end' });
 
-const spacer = document.createElement('span');
-spacer.className = 'mf-spacer';
-bar.appendChild(spacer);
+const overlay = el('div', { class: 'mf-preview', role: 'dialog', 'aria-modal': 'true', 'aria-labelledby': 'mf-preview-title', hidden: true },
+    el('header', { class: 'mf-preview__bar' }, symbol, title, counter, saveButton, revertButton, editButton, downloadButton, closeButton),
+    stage, previous, next);
 
-function barButton(iconName, label, handler) {
-    const button = document.createElement('button');
-    button.type = 'button';
-    button.className = 'mfx-btn';
-    button.title = label;
-    button.setAttribute('aria-label', label);
-    button.appendChild(icon(iconName, 16));
-    button.addEventListener('click', handler);
-    bar.appendChild(button);
-    return button;
-}
+document.body.append(overlay);
 
-const editButton = barButton('pencil', t('Edit'), () => startEditing());
-const saveButton = barButton('save', t('Save'), () => save());
-const revertButton = barButton('refresh', t('Revert'), () => revert());
-
-const downloadButton = barButton('download', t('Download'), () => {
-    if (context) {
-        window.location.href = api.downloadUrl(context.rootId, current().path);
-    }
-});
-
-barButton('x', t('Close'), () => close());
-
-const stage = document.createElement('div');
-stage.className = 'mfx-preview-stage';
-
-const previous = document.createElement('button');
-previous.type = 'button';
-previous.className = 'mfx-preview-nav mfx-preview-prev';
-previous.setAttribute('aria-label', t('Back'));
-previous.appendChild(icon('chevron', 22));
-previous.addEventListener('click', () => step(-1));
-
-const next = document.createElement('button');
-next.type = 'button';
-next.className = 'mfx-preview-nav mfx-preview-next';
-next.setAttribute('aria-label', t('Forward'));
-next.appendChild(icon('chevron', 22));
-next.addEventListener('click', () => step(1));
-
-overlay.appendChild(bar);
-overlay.appendChild(previous);
-overlay.appendChild(stage);
-overlay.appendChild(next);
-document.body.appendChild(overlay);
-
-overlay.addEventListener('mousedown', event => {
-    if (event.target === overlay || event.target === stage) {
+stage.addEventListener('click', event => {
+    if (event.target === stage && !text.editing) {
         close();
     }
 });
@@ -91,13 +46,20 @@ overlay.addEventListener('mousedown', event => {
 const current = () => context.entries[context.index];
 
 /** Ungespeicherte Änderungen nicht stillschweigend wegwerfen. */
-async function mayLeave() {
-    if (!text.dirty) {
-        return true;
-    }
+/** Das gerade laufende Speichern. */
+let saving = null;
 
-    return askConfirm(t('UnsavedTitle'), t('UnsavedQuestion'), t('Discard'), true);
+async function mayLeave() {
+    // Läuft das Speichern noch, entscheidet erst sein Ergebnis, ob etwas offen ist.
+    await saving;
+    return !text.dirty || askConfirm(t('UnsavedTitle'), t('UnsavedQuestion'), t('Discard'), true);
 }
+
+window.addEventListener('beforeunload', event => {
+    if (text.dirty) {
+        event.preventDefault();
+    }
+});
 
 async function close() {
     if (!await mayLeave()) {
@@ -105,26 +67,19 @@ async function close() {
     }
 
     stage.replaceChildren();
-    stage.classList.remove('is-text');
     overlay.hidden = true;
+    document.querySelector('.mat-app').inert = false;
     context = null;
     resetText();
+    origin?.focus?.({ preventScroll: true });
 }
 
 function resetText() {
-    text.loaded = '';
-    text.modified = null;
-    text.editable = false;
-    text.editing = false;
-    text.dirty = false;
+    Object.assign(text, { loaded: '', modified: null, editable: false, editing: false, dirty: false });
 }
 
 async function step(direction) {
-    if (!context || context.entries.length < 2) {
-        return;
-    }
-
-    if (!await mayLeave()) {
+    if (!context || context.entries.length < 2 || !await mayLeave()) {
         return;
     }
 
@@ -133,128 +88,101 @@ async function step(direction) {
     render();
 }
 
-function message(text) {
-    const box = document.createElement('div');
-    box.className = 'mfx-preview-message';
-    box.textContent = text;
-    return box;
-}
+const message = (iconName, content) => el('div', { class: 'mf-preview__message' }, icon(iconName), el('p', { text: content }));
 
 function updateBar() {
     const entry = current();
+    const single = context.entries.length < 2;
 
+    symbol.replaceChildren(fileIcon(entry));
     title.textContent = entry.name + (text.dirty ? ' •' : '');
-    counter.textContent = context.entries.length > 1
-        ? `${context.index + 1} / ${context.entries.length}`
-        : formatSize(entry.size);
+    counter.textContent = [formatSize(entry.size), single ? '' : `${context.index + 1} / ${context.entries.length}`].filter(Boolean).join(' · ');
 
     downloadButton.hidden = !context.canDownload;
-    previous.hidden = context.entries.length < 2 || text.editing;
-    next.hidden = context.entries.length < 2 || text.editing;
-
+    previous.hidden = next.hidden = single || text.editing;
     editButton.hidden = !text.editable || text.editing;
-    saveButton.hidden = !text.editing;
-    revertButton.hidden = !text.editing;
+    saveButton.hidden = revertButton.hidden = !text.editing;
 }
 
 async function render() {
     const entry = current();
+    const url = api.previewUrl(context.rootId, entry.path);
 
     updateBar();
-    stage.classList.remove('is-text');
-    stage.replaceChildren();
-    const url = `/api/fs/preview?rootId=${encodeURIComponent(context.rootId)}&path=${encodeURIComponent(entry.path)}`;
+    stage.dataset.kind = entry.preview;
 
     if (entry.preview === 'image') {
-        const image = document.createElement('img');
-        image.className = 'mfx-preview-image';
-        image.alt = entry.name;
-        image.src = url;
-        stage.appendChild(image);
-        return;
+        const image = el('img', { class: 'mf-preview__image', src: url, alt: entry.name });
+        image.addEventListener('error', () => image.replaceWith(message('file-image', t('NotPreviewable'))));
+        stage.replaceChildren(image);
+    } else if (entry.preview === 'video' || entry.preview === 'audio') {
+        stage.replaceChildren(el(entry.preview, { class: 'mf-preview__media', src: url, controls: true, autoplay: true }));
+    } else if (entry.preview === 'pdf') {
+        stage.replaceChildren(el('iframe', { class: 'mf-preview__frame', src: url, title: entry.name }));
+    } else if (entry.preview === 'text') {
+        await renderText(entry);
+    } else {
+        stage.replaceChildren(message('file', t('NotPreviewable')));
     }
+}
 
-    if (entry.preview === 'video' || entry.preview === 'audio') {
-        const media = document.createElement(entry.preview === 'video' ? 'video' : 'audio');
-        media.className = 'mfx-preview-media';
-        media.src = url;
-        media.controls = true;
-        media.autoplay = true;
-        stage.appendChild(media);
-        return;
-    }
+async function renderText(entry) {
+    stage.replaceChildren(message('clock', t('Loading')));
 
-    if (entry.preview === 'pdf') {
-        const frame = document.createElement('iframe');
-        frame.className = 'mfx-preview-frame';
-        frame.src = url;
-        frame.title = entry.name;
-        stage.appendChild(frame);
-        return;
-    }
+    let result;
 
-    if (entry.preview === 'text') {
-        stage.appendChild(message(t('Loading')));
-
-        try {
-            const result = await api.text(context.rootId, entry.path);
-
-            text.loaded = result.content;
-            text.modified = result.modified;
-            text.editable = !!result.editable && !!context.canWrite;
-            text.dirty = false;
-
-            if (!text.editor) {
-                text.editor = createEditor({
-                    onChange: () => {
-                        const dirty = text.editor.getValue() !== text.loaded;
-
-                        if (dirty !== text.dirty) {
-                            text.dirty = dirty;
-                            updateBar();
-                        }
-                    },
-                    onSave: () => save()
-                });
-            }
-
-            text.editor.setValue(result.content, entry.name);
-            text.editor.setReadOnly(!text.editing);
-
-            // Auf breiten Schirmen bleibt der Text in lesbarer Breite stehen.
-            const sheet = document.createElement('div');
-            sheet.className = 'mfx-preview-doc';
-            sheet.appendChild(text.editor.element);
-
-            if (result.truncated) {
-                const note = document.createElement('div');
-                note.className = 'mfx-preview-note';
-                note.textContent = `${t('Truncated')} · ${formatSize(result.size)}`;
-                sheet.appendChild(note);
-            }
-
-            stage.classList.add('is-text');
-            stage.replaceChildren(sheet);
-            updateBar();
-
-            if (context.startInEdit && text.editable) {
-                context.startInEdit = false;
-                startEditing();
-            }
-        } catch (error) {
-            stage.replaceChildren(message(t(errorKey(error && error.code), t('Error'))));
+    try {
+        result = await api.text(context.rootId, entry.path);
+    } catch (error) {
+        if (context && current() === entry) {
+            stage.replaceChildren(message('alert', errorText(error.code)));
         }
 
         return;
     }
 
-    stage.appendChild(message(t('NotPreviewable')));
+    // Inzwischen weitergeblättert oder geschlossen.
+    if (!context || current() !== entry) {
+        return;
+    }
+
+    text.loaded = result.content;
+    text.modified = result.modified;
+    text.editable = !!result.editable && context.canWrite;
+
+    text.editor ??= createEditor({
+        onChange: () => {
+            const dirty = text.editor.getValue() !== text.loaded;
+
+            if (dirty !== text.dirty) {
+                text.dirty = dirty;
+                updateBar();
+            }
+        },
+        onSave: () => save()
+    });
+
+    text.editor.setValue(result.content, entry.name);
+    text.editor.setReadOnly(true);
+    text.editor.input.setAttribute('aria-label', entry.name);
+
+    // Auf breiten Schirmen bleibt der Text in lesbarer Breite stehen.
+    stage.replaceChildren(el('div', { class: 'mf-preview__sheet' },
+        text.editor.element,
+        result.truncated ? el('p', { class: 'mf-preview__note', text: `${t('Truncated')} · ${formatSize(result.size)}` }) : null));
+
+    updateBar();
+
+    if (context.startInEdit) {
+        context.startInEdit = false;
+        startEditing();
+    }
 }
 
 // ---------------------------------------------------------------- Bearbeiten
 
 function startEditing() {
-    if (!text.editable || !text.editor) {
+    if (!text.editable) {
         return;
     }
 
@@ -264,14 +192,15 @@ function startEditing() {
     updateBar();
 }
 
-async function save() {
-    if (!text.editing || !context) {
-        return;
+function save() {
+    if (text.editing && context && !saving) {
+        saving = store().finally(() => { saving = null; });
     }
+}
 
+async function store() {
     const entry = current();
     const content = text.editor.getValue();
-
     saveButton.disabled = true;
 
     try {
@@ -279,19 +208,15 @@ async function save() {
 
         text.loaded = content;
         text.modified = result.modified;
-        text.dirty = false;
+        text.dirty = text.editor.getValue() !== content;
         entry.size = result.size;
         entry.modified = result.modified;
 
-        flash(t('Common.Saved'));
+        flash(t('Saved'));
         updateBar();
-
-        if (context.onSaved) {
-            context.onSaved();
-        }
+        context.onSaved?.();
     } catch (error) {
-        const code = error && error.code;
-        flash(t(errorKey(code), t('Error')), true);
+        flash(errorText(error.code), true);
     } finally {
         saveButton.disabled = false;
     }
@@ -299,26 +224,23 @@ async function save() {
 
 /** Zurück auf den zuletzt geladenen Stand - ohne die Datei erneut zu holen. */
 async function revert() {
-    if (text.dirty && !await askConfirm(t('UnsavedTitle'), t('UnsavedQuestion'), t('Discard'), true)) {
+    if (!await mayLeave()) {
         return;
     }
 
     text.editor.setValue(text.loaded, current().name);
+    text.editor.setReadOnly(true);
     text.editing = false;
     text.dirty = false;
-    text.editor.setReadOnly(true);
     updateBar();
 }
 
 /**
- * Öffnet die Vorschau für einen Eintrag; mit den übrigen Dateien lässt sich blättern.
+ * Öffnet die Vorschau für einen Eintrag; durch die übrigen Dateien lässt sich blättern.
  * @param options {{canDownload, canWrite, edit, onSaved}}
  */
-export function openPreview(rootId, entries, startPath, options) {
-    const settings = options || {};
-    const previewable = entries.filter(entry => !entry.isDirectory && entry.preview !== 'none');
-    const list = previewable.length > 0 ? previewable : entries.filter(entry => !entry.isDirectory);
-    const index = Math.max(0, list.findIndex(entry => entry.path === startPath));
+export function openPreview(rootId, entries, startPath, { canDownload, canWrite, edit, onSaved } = {}) {
+    const list = entries.filter(entry => !entry.isDirectory && entry.preview && entry.preview !== 'none');
 
     if (list.length === 0) {
         return;
@@ -329,28 +251,26 @@ export function openPreview(rootId, entries, startPath, options) {
     context = {
         rootId,
         entries: list,
-        index,
-        canDownload: !!settings.canDownload,
-        canWrite: !!settings.canWrite,
-        startInEdit: !!settings.edit,
-        onSaved: settings.onSaved
+        index: Math.max(0, list.findIndex(entry => entry.path === startPath)),
+        canDownload: !!canDownload,
+        canWrite: !!canWrite,
+        startInEdit: !!edit,
+        onSaved
     };
 
+    origin = document.activeElement;
     overlay.hidden = false;
+    document.querySelector('.mat-app').inert = true;
+    closeButton.focus({ preventScroll: true });
     render();
 }
 
-export function isPreviewOpen() {
-    return !overlay.hidden;
-}
+export const isPreviewOpen = () => !overlay.hidden;
 
 document.addEventListener('keydown', event => {
-    if (overlay.hidden) {
+    if (overlay.hidden || document.querySelector('dialog[open]')) {
         return;
     }
-
-    // Im Editor gehören die Tasten dem Text.
-    const inEditor = event.target instanceof Element && event.target.closest('.mfe');
 
     if (event.key === 'Escape') {
         event.preventDefault();
@@ -358,15 +278,13 @@ document.addEventListener('keydown', event => {
         return;
     }
 
-    if (inEditor) {
+    // Im Editor und in der Wiedergabe gehören die Pfeiltasten dem Inhalt.
+    if (event.target instanceof Element && event.target.closest('.mfe, video, audio')) {
         return;
     }
 
-    if (event.key === 'ArrowRight') {
+    if (event.key === 'ArrowRight' || event.key === 'ArrowLeft') {
         event.preventDefault();
-        step(1);
-    } else if (event.key === 'ArrowLeft') {
-        event.preventDefault();
-        step(-1);
+        step(event.key === 'ArrowRight' ? 1 : -1);
     }
 });

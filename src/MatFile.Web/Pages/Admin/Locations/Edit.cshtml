@@ -1,0 +1,113 @@
+@page
+@model MatFile.Web.Pages.Admin.Locations.EditModel
+@{
+    ViewData["Title"] = Model.Heading;
+    ViewData["Crumbs"] = new List<(string, string?)> { (L["Admin.Title"].Value, null), (L["Admin.Roots"].Value, "/Admin/Locations"), (Model.Heading, null) };
+    ViewData["Width"] = "narrow";
+    var pathError = ViewData.ModelState["Path"]?.Errors.FirstOrDefault()?.ErrorMessage;
+}
+
+<form class="mat-form" method="post" novalidate id="location-form" data-id="@Model.Id">
+    <input type="hidden" name="ReturnUrl" value="@Model.ReturnUrl" />
+    <partial name="_MatFormSummary" model="ViewData.ModelState" />
+
+    <div class="mat-card">
+        <div class="mat-card__body mat-form">
+            <fieldset class="mat-fieldset mf-types">
+                <legend class="mat-legend">@L["Root.Type"]</legend>
+                @foreach (var type in MatFile.Web.Pages.Admin.Locations.EditModel.Types)
+                {
+                    <label class="mf-type">
+                        <input type="radio" name="Type" value="@type" checked="@(Model.Type == type)" />
+                        @UiHtml.Icon(MatFile.Web.Pages.Admin.Locations.IndexModel.Icon(type))
+                        <span>@MatFile.Web.Pages.Admin.Locations.EditModel.TypeLabel(type, L["Explorer.TypeLocal"].Value)</span>
+                    </label>
+                }
+            </fieldset>
+            <mat-field name="Name" label="@L["Root.Name"]" value="@Model.Name" required autocomplete="off" msg-required="@L["Root.Error.NameRequired"]" />
+            <mat-field name="IsEnabled" kind="switch" label="@L["Explorer.Enabled"]" value="@Model.IsEnabled" />
+        </div>
+    </div>
+
+    <div class="mat-card">
+        <div class="mat-card__head">@UiHtml.Icon("hard-drive")<h2 class="mat-card__title">@L["Explorer.SectionTarget"]</h2></div>
+        <div class="mat-card__body mat-form">
+            <mat-field name="Host" label="@L["Explorer.Server"]" value="@Model.Host" placeholder="192.168.1.100" autocomplete="off" show-if="Type" show-value="Smb,Sftp,Ftp" />
+            <mat-field name="Port" kind="number" label="@L["Explorer.Port"]" value="@Model.Port" min="0" max="65535" optional hint="@L["Explorer.PortHint"]" show-if="Type" show-value="Smb,Sftp,Ftp" />
+            <mat-field name="Url" kind="url" label="@L["Explorer.Address"]" value="@Model.Url" placeholder="https://nas.example.com/remote.php/dav/files/user" autocomplete="off" mono show-if="Type" show-value="WebDav" />
+            <mat-field name="Share" label="@L["Explorer.Share"]" value="@Model.Share" optional autocomplete="off" hint="@L["Explorer.ShareHint"]" show-if="Type" show-value="Smb" />
+            <div class="mat-field @(pathError is null ? "" : "is-invalid")">
+                <label class="mat-label" for="Path">@L["Explorer.Path"]</label>
+                <div class="mf-path-row">
+                    <input class="mat-input mat-mono" id="Path" name="Path" value="@Model.Path" autocomplete="off" spellcheck="false" aria-describedby="Path-error" />
+                    <button type="button" class="mat-btn mat-btn--secondary" data-location-browse>@UiHtml.Icon("folder-open")<span>@L["Explorer.Browse"]</span></button>
+                </div>
+                <span class="mat-hint" data-show-if="Type" data-show-value="Local">@L["Explorer.PathHint"]</span>
+                <span class="mat-hint" data-show-if="Type" data-show-value="Smb,Sftp,Ftp,WebDav">@L["Explorer.PathHintRemote"]</span>
+                <span class="mat-error" id="Path-error" aria-live="polite">@pathError</span>
+            </div>
+            <mat-field name="UseTls" kind="switch" label="@L["Explorer.UseTls"]" value="@Model.UseTls" show-if="Type" show-value="Ftp,WebDav" />
+            <mat-field name="Passive" kind="switch" label="@L["Explorer.Passive"]" value="@Model.Passive" show-if="Type" show-value="Ftp" />
+        </div>
+    </div>
+
+    <div class="mat-card" data-show-if="Type" data-show-value="Smb,Sftp,Ftp,WebDav">
+        <div class="mat-card__head">@UiHtml.Icon("lock")<h2 class="mat-card__title">@L["Explorer.SectionLogin"]</h2></div>
+        <div class="mat-card__body mat-form">
+            <mat-field name="Login" label="@L["Explorer.User"]" value="@Model.Login" optional autocomplete="off" />
+            <mat-field name="Password" kind="password" label="@L["Explorer.Password"]" optional autocomplete="new-password" hint="@(Model.HasPassword ? L["Explorer.PasswordStored"].Value : null)" />
+            @if (Model.HasPassword)
+            {
+                <mat-field name="ClearPassword" kind="switch" label="@L["Root.ClearPassword"]" value="@Model.ClearPassword" />
+            }
+        </div>
+    </div>
+
+    <div class="mat-card">
+        <div class="mat-card__head">@UiHtml.Icon("shield")<h2 class="mat-card__title">@L["Root.Access"]</h2></div>
+        <div class="mat-card__body mat-form">
+            <p class="mat-hint">@L["Root.AccessShort"]</p>
+            <mat-table caption="@L["Root.Access"]">
+                <thead>
+                    <tr>
+                        <th scope="col">@L["Root.Role"]</th>
+                        @foreach (var right in MatFile.Web.Pages.Admin.Locations.EditModel.Rights)
+                        {
+                            <th scope="col" class="mf-right">@L["Access." + right]</th>
+                        }
+                    </tr>
+                </thead>
+                <tbody>
+                    @foreach (var (roleId, roleName) in Model.Roles)
+                    {
+                        <tr>
+                            <th scope="row">@roleName</th>
+                            @foreach (var right in MatFile.Web.Pages.Admin.Locations.EditModel.Rights)
+                            {
+                                <td class="mf-right" data-label="@L["Access." + right]">
+                                    <input type="checkbox" name="Access" value="@roleId:@right" checked="@Model.Has(roleId, right)" aria-label="@roleName: @L["Access." + right]" />
+                                </td>
+                            }
+                        </tr>
+                    }
+                </tbody>
+            </mat-table>
+        </div>
+    </div>
+
+    <div class="mat-card">
+        <div class="mat-card__body mat-form">
+            <mat-field name="SortOrder" kind="number" label="@L["Root.SortOrder"]" value="@Model.SortOrder" min="0" hint="@L["Explorer.SortOrderHint"]" />
+        </div>
+    </div>
+
+    <mat-buttons save="@L["Common.Save"]" back="@Model.BackUrl" back-label="@L["Common.Back"]"
+                 delete-handler="@(Model.IsNew ? null : "Delete")" delete-label="@L["Root.Remove"]" delete-confirm="@L["Explorer.RemoveLocationQuestion", Model.Heading]">
+        <button type="button" class="mat-btn mat-btn--secondary" data-location-test>@UiHtml.Icon("plug")<span>@L["Explorer.TestConnection"]</span></button>
+    </mat-buttons>
+</form>
+
+@section Scripts {
+    <partial name="_ClientTexts" />
+    <script type="module" src="~/js/location.js" asp-append-version="true"></script>
+}

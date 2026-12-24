@@ -1,0 +1,54 @@
+@page
+@model MatFile.Web.Pages.Admin.ActivityModel
+@{
+    ViewData["Title"] = L["Activity.Title"].Value;
+    ViewData["Crumbs"] = new List<(string, string?)> { (L["Admin.Title"].Value, null), (L["Activity.Title"].Value, null) };
+    var first = Model.Toolbar.Total == 0;
+}
+
+<div class="mat-list">
+    <partial name="_MatToolbar" model="Model.Toolbar" />
+
+    @if (Model.Items.Count == 0)
+    {
+        <partial name="_MatEmpty" model="@(new EmptyStateModel("activity", L["Activity.Empty"].Value, first ? "" : L["List.ChangeTools"].Value, first, ResetUrl: Model.Toolbar.UrlReset()))" />
+    }
+    else
+    {
+        <mat-table caption="@L["Activity.Title"]">
+            <thead>
+                <tr>
+                    <th scope="col">@L["Activity.What"]</th>
+                    <th scope="col">@L["Activity.Where"]</th>
+                    <th scope="col">@L["Activity.Who"]</th>
+                    <th scope="col">@L["Activity.When"]</th>
+                    <th scope="col" class="mat-hide-sm">@L["Activity.Ip"]</th>
+                </tr>
+            </thead>
+            <tbody>
+                @foreach (var item in Model.Items)
+                {
+                    var root = Model.RootName(item.RootId);
+                    <tr>
+                        <td data-label="@L["Activity.What"]"><strong>@Model.ActionLabel(item.Action)</strong></td>
+                        <td data-label="@L["Activity.Where"]" class="mf-activity-path">
+                            @if (root is null && string.IsNullOrEmpty(item.Path))
+                            {
+                                <text>–</text>
+                            }
+                            else
+                            {
+                                @root<text>/</text>@item.Path
+                            }
+                        </td>
+                        <td data-label="@L["Activity.Who"]">@(item.User ?? item.Username ?? "–")</td>
+                        <td data-label="@L["Activity.When"]">@UiDates.Stamp(item.Date)</td>
+                        <td data-label="@L["Activity.Ip"]" class="mat-mono mat-hide-sm">@(item.Ip ?? "–")</td>
+                    </tr>
+                }
+            </tbody>
+        </mat-table>
+    }
+
+    <partial name="_MatPager" model="Model.Pager" />
+</div>

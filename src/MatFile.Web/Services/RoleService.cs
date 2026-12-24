@@ -62,6 +62,8 @@ public sealed class RoleService
         };
     }
 
+    public Task<int> CountAsync() => _db.Role.CountAsync();
+
     public Task<Role?> GetAsync(long id) => _db.Role.FirstOrDefaultAsync(r => r.Id == id);
 
     public async Task<SaveResult> SaveAsync(long? id, string name, string? description, Permission permissions)

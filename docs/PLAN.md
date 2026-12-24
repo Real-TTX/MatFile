@@ -11,7 +11,7 @@
 |---|---|
 | Backend | ASP.NET Core 10 (SDK 10.0.203 lokal vorhanden) |
 | Frontend | **Razor Pages + Vanilla JS (ES-Module)**, kein Node-Build, keine JS-Bibliothek |
-| Styling | **Eigenes CSS-Designsystem** (CSS-Variablen, Light/Dark), angelehnt an Synology FileStation / Finder |
+| Styling | **MatUi** (das gemeinsame Toolkit der Mat-Apps, NuGet-Paket aus MatDesign), dazu wenig eigenes CSS für den Explorer |
 | Remote-Zugriff | **In-Process-Provider** (SFTP/FTP/WebDAV/SMB) **+ optionaler OS-Mount** (NFS, alternativ SMB) |
 | Sprachen | **Englisch (Standard)** und **Deutsch**, umschaltbar im UI (.resx-Ressourcen) |
 | Datenbank | SQLite (Logik) + JSON (Konfiguration) |
@@ -390,7 +390,7 @@ Commits und PRs laufen ausschließlich unter **Matthias Schmoldt** — keine Co-
 |---|---|---|
 | **M0** | Repo-Skeleton, Branches `main`/`dev`, .gitignore, Solution, Dockerfile, Compose dev/release, GitHub Action, Versionierung | Container startet auf `:2222`, zeigt Platzhalterseite |
 | **M1** | EF Core + SQLite, alle Tabellen, Audit-Interceptor, Seed-Admin, Login/Logout, DB-gestützte Session (restart-fest), Rollen & Policies, **Mehrsprachigkeit EN/DE** | Anmeldung funktioniert, Session überlebt Neustart |
-| **M2** | Designsystem-CSS, Layout, Controls (`_Table`, `_Pagination`, `_FormLayout`, `_TabBar`, `_Toolbar`), CRUD für User & Rollen | Verwaltung nach Guidelines nutzbar |
+| **M2** | Oberfläche auf MatUi, Listen- und Bearbeitungsseiten, CRUD für User & Rollen | Verwaltung nach Guidelines nutzbar |
 | **M3** | `IStorageProvider` + `LocalProvider`, `PathGuard`, Root-Verwaltung im UI, `RootAccess`-Rechte, Listing-API (`/api/fs/roots`, `/api/fs/list`) | Mehrere Home-/Root-Paths konfigurierbar und browsebar |
 | **M4** | Explorer-Shell: Sidebar, Breadcrumb, Liste/Kacheln, Mehrfachauswahl, Sortierung, Tabs (inkl. persistent), Bookmarks, **Download** (aus M5 vorgezogen) | Navigation komplett |
 | **M5** | Datei-Operationen: Upload (chunked/resumable), ZIP-Download, Komprimieren, Entpacken, Copy/Cut/Paste, Move, Rename, Delete, Neuer Ordner, Job-Queue mit Fortschritt | Voller Funktionsumfang lokal |

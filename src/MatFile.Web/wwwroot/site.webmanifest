@@ -7,7 +7,7 @@
   "display": "standalone",
   "orientation": "any",
   "background_color": "#12161f",
-  "theme_color": "#3b82f6",
+  "theme_color": "#3472d8",
   "icons": [
     {
       "src": "/icons/matfile.svg",

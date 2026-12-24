@@ -19,7 +19,9 @@ public class ErrorModel : PageModel
     public int? ErrorCode { get; set; }
 
     public string? RequestId { get; private set; }
-    public bool ShowRequestId => !string.IsNullOrEmpty(RequestId);
+
+    /// <summary>Die Kennung hilft nur bei einem echten Fehler, nicht bei einer falschen Adresse oder einem fehlenden Recht.</summary>
+    public bool ShowRequestId => !string.IsNullOrEmpty(RequestId) && ErrorCode is null or >= 500;
 
     public string Title { get; private set; } = string.Empty;
     public string Message { get; private set; } = string.Empty;

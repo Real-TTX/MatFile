@@ -26,6 +26,7 @@ var settings = configStore.Settings;
 builder.Services.AddSingleton(paths);
 builder.Services.AddSingleton(configStore);
 builder.Services.AddSingleton<AppInfo>();
+builder.Services.AddSingleton<UiSprite>();
 builder.Services.AddSingleton<PasswordHasher>();
 builder.Services.AddHttpContextAccessor();
 builder.Services.AddSingleton<ICurrentUser, HttpCurrentUser>();
@@ -96,16 +97,10 @@ builder.Services.AddAuthentication(MatFileClaims.AuthenticationScheme)
         options.ExpireTimeSpan = TimeSpan.FromDays(settings.SessionLifetimeDays);
         options.SlidingExpiration = true;
         options.Events.OnValidatePrincipal = AuthService.ValidatePrincipalAsync;
-        // Seitenaufrufe werden umgeleitet, API-Aufrufe bekommen einen Statuscode.
+        // Ein fehlendes Recht ist überall ein 403; bei Seiten zeigt die Fehlerseite den Text dazu.
         options.Events.OnRedirectToAccessDenied = context =>
         {
-            if (context.Request.Path.StartsWithSegments("/api"))
-            {
-                context.Response.StatusCode = StatusCodes.Status403Forbidden;
-                return Task.CompletedTask;
-            }
-
-            context.Response.Redirect("/Error?code=403");
+            context.Response.StatusCode = StatusCodes.Status403Forbidden;
             return Task.CompletedTask;
         };
 
@@ -154,7 +149,12 @@ builder.Services.AddRazorPages(options =>
     options.Conventions.AllowAnonymousToPage("/Login");
     options.Conventions.AllowAnonymousToPage("/Error");
     options.Conventions.AllowAnonymousToPage("/SetLanguage");
-    // Die Verwaltung läuft über /api - dort hängt die Autorisierung an den Endpunkten.
+    // Die Verwaltung: jeder Bereich braucht sein eigenes Recht (dasselbe wie an den Endpunkten unter /api).
+    options.Conventions.AuthorizeFolder("/Admin/Users", MatFilePolicies.ManageUsers);
+    options.Conventions.AuthorizeFolder("/Admin/Roles", MatFilePolicies.ManageRoles);
+    options.Conventions.AuthorizeFolder("/Admin/Locations", MatFilePolicies.ManageRoots);
+    options.Conventions.AuthorizePage("/Admin/Activity", MatFilePolicies.ViewActivityLog);
+    options.Conventions.AuthorizePage("/Admin/System", MatFilePolicies.ManageSettings);
 })
 .AddViewLocalization()
 .AddDataAnnotationsLocalization(options =>
@@ -242,6 +242,8 @@ app.Use(async (context, next) =>
                       || path.StartsWith("/css", StringComparison.OrdinalIgnoreCase)
                       || path.StartsWith("/js", StringComparison.OrdinalIgnoreCase)
                       || path.StartsWith("/icons", StringComparison.OrdinalIgnoreCase)
+                      || path.StartsWith("/_content", StringComparison.OrdinalIgnoreCase)
+                      || path.StartsWith("/favicon.ico", StringComparison.OrdinalIgnoreCase)
                       || path.StartsWith("/healthz", StringComparison.OrdinalIgnoreCase)
                       || path.StartsWith("/site.webmanifest", StringComparison.OrdinalIgnoreCase);
 

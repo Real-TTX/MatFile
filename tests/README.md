@@ -71,56 +71,38 @@ damit `sample-data/` aus dem Repo nicht mit Testdateien verschmutzt wird.
 
 Gemeinsame Hilfen stehen in `_helpers.ps1`: Anmeldung, JSON-Aufrufe mit Statuscode und
 Fehlerkörper sowie das Anlegen von Speicherorten, Benutzern und Rechtematrizen über `/api`.
-Seit die Verwaltung im Administrationsbereich steckt, gibt es keine Adminseiten mehr, gegen
-die man testen könnte – die Suiten sprechen direkt die API an, die auch die Oberfläche benutzt.
+Von den Verwaltungsseiten prüfen die Skripte nur, ob sie sich mit dem Recht öffnen und ohne es
+mit 403 antworten; bedient werden sie von der Oberflächenprüfung.
 
 ## Oberflächenprüfung im Browser
 
-`ui-check.mjs` startet Edge im Headless-Modus, meldet sich an, öffnet den Explorer und
-prüft, was die HTTP-Tests nicht sehen: ob das JavaScript ohne Fehler läuft, ob Seitenleiste,
-Tabs, Breadcrumb und Liste gefüllt sind, ob Auswahl und Kontextmenü reagieren. Am Ende
-entsteht ein Screenshot. Der Exitcode ist 1, sobald eine Konsolenmeldung als Fehler auftaucht.
+In `tests/ui` liegen zwei Prüfungen mit `playwright-core` und dessen eigener Headless-Shell – nie
+mit einem installierten Edge oder Chrome. Die CI führt beide bei jedem Push gegen die gebaute
+Anwendung aus und hebt die Bilder im Artefakt `testergebnis` auf.
 
 ```powershell
-# Setzt einen bereits angelegten Speicherort voraus, z. B. nach test-explorer.ps1
-node .\tests\ui-check.mjs http://localhost:2222 admin admin .\explorer.png
+cd tests\ui
+npm ci
+npm run browser      # einmalig: die Headless-Shell holen
 
-# Speicherort über das Pluszeichen anlegen, bearbeiten, entfernen
-node .\tests\ui-check-locations.mjs http://localhost:2222 admin .\rootflow.png
-
-# Erweiterte Suche als Tab: Pluszeichen, Fortschritt, Inhaltssuche, Sprung in den Ordner
-node .\tests\ui-check-search.mjs http://localhost:2222 admin Suche .\search.png
-
-# Administrationsbereich: Benutzer, Rollen, Rechtematrix eines Speicherorts, Systemeinstellungen
-node .\tests\ui-check-manage.mjs http://localhost:2222 admin .\manage.png
-
-# Texteditor: Syntaxhervorhebung, Breite, Bearbeiten und Speichern
-node .\tests\ui-check-editor.mjs http://localhost:2222 admin Demo .\editor.png
-
-# Schmale Schirme: 1440 bis 390 px, Details statt Liste, Seitenleiste als Überlagerung
-node .\tests\ui-check-mobile.mjs http://localhost:2222 admin .\mobile.png
+node files.mjs --base http://localhost:2223 --storage /storage/sample
+node pages.mjs --base http://localhost:2223 --shots .\bilder
 ```
 
-`ui-check.mjs` vergleicht außerdem den **Zustand jedes Speicherorts** mit `/api/fs/status`:
-was die API als nicht erreichbar meldet, muss in der Leiste ein rotes Kreuz und einen
-gedämpften Namen haben - und umgekehrt.
+| Skript | Prüft |
+|---|---|
+| `files.mjs` | Bedient den Explorer wie ein Mensch: Speicherort über die Verwaltung anlegen (Verbindungstest, Ordnerauswahl), Ordner und Dateien anlegen, Dateien und ganze Ordner hochladen, Überschreiben mit „für alle“, Ablegen mit der Maus, Umbenennen, Kopieren, Ausschneiden, Packen, Suche im eigenen Tab, Editor samt Schließen direkt nach dem Speichern, Favoriten, Kacheln, Details, Löschen. Arbeitet in einem eigenen Unterordner und räumt ihn wieder weg |
+| `pages.mjs` | Jede Seite in vier Größen (PC, schmal, Tablet, Handy; hell und dunkel, Deutsch und Englisch): nichts läuft seitlich über, der Inhalt beginnt oben, das Menü lässt sich als Schublade öffnen, der Browser meldet keinen Fehler. Dazu ein Benutzer ohne Verwaltungsrechte: kein Weg in die Verwaltung, direkte Aufrufe enden mit 403 |
 
-Der Exitcode von `ui-check.mjs` deckt jetzt auch **Fehler in den eingespielten
-Schnipseln** ab (`scriptErrors` in der Ausgabe). Vorher lieferte ein Schritt, dem die
-Grundlage fehlte, einfach kein Ergebnis - und der Check galt trotzdem als grün.
+Beide nehmen `--user` und `--password` (Vorgabe `admin` / `admin`) und enden mit Exitcode 1,
+sobald etwas nicht stimmt.
 
-`ui-check.mjs` öffnet außerdem **„Alle Speicherorte"**: es müssen so viele Kacheln stehen, wie
-`/api/fs/roots` Speicherorte meldet, die erste Brotkrume muss „Alle Speicherorte" sein, Upload und
-Neu müssen aus sein, ein Klick auf eine Kachel muss den Speicherort im selben Tab öffnen
-und die Brotkrume zurück in die Übersicht führen. Das Bild dazu liegt neben dem
-Hauptbild als `*-alle-speicherorte.png`.
+Ohne Browser und ohne Server laufen zwei kleine Prüfungen:
 
-`ui-check-mobile.mjs` prüft bei fünf Breiten, dass die Seite nicht waagerecht scrollt,
-die Dateiliste sichtbar bleibt, die Menüleiste nicht umbricht (sondern schiebt) und dass
-man auf dem Telefon aus den Details wieder zur Liste kommt. Der Exitcode ist 1, sobald
-eine dieser Bedingungen kippt – die Ausgabe nennt dann Breite und Grund.
-
-Benötigt Node (nur für diesen Check, nicht für den Build) und Playwrights Headless-Shell (`npx playwright-core install chromium-headless-shell`).
+```powershell
+node tests/js-check.mjs      # Syntax aller ES-Module
+node tests/text-check.mjs    # jeder benutzte Text steht in beiden Sprachen, keiner liegt ungenutzt herum
+```
 
 Weicht das Startkennwort ab (z. B. per `MATFILE_ADMIN_PASSWORD` gesetzt), lässt es sich
 mit `-SeedPassword <kennwort>` übergeben.
@@ -128,7 +110,7 @@ mit `-SeedPassword <kennwort>` übergeben.
 | Skript | Prüft |
 |---|---|
 | `test-auth.ps1` | Zugriffsschutz, Anmeldung, Kontosperre, erzwungener Kennwortwechsel, Sitzung übersteht Container-Neustart, Abmeldung, Sprachumschaltung und gespeicherte Sprachwahl, `/healthz`, **Rate-Limit für Anmeldeversuche** (429 mit `Retry-After`, Anmeldeseite und übrige Aufrufe bleiben erreichbar – steht am Ende der Suite, weil die Adresse danach eine Minute gebremst ist) |
-| `test-admin.ps1` | Verwaltung über die API: Benutzerliste mit Suche/Sortierung/Seiten, Benutzer anlegen/ändern/löschen, doppelter Benutzername, Kennwortpflicht, Rollen anlegen/ändern/löschen samt Rechtekatalog, Schutz von Systemrollen, benutzten Rollen und des eigenen Kontos, Rechteprüfung für Nicht-Administratoren, entfernte Adminseiten, **Kennwortwechsel je Benutzer** (Anmeldung führt zum Wechsel, Kennzeichen fällt danach weg), **Systemeinstellungen** lesen/speichern inkl. Begrenzung der Werte, sofort wirkender Mindestlänge und Sperre ohne `ManageSettings`, **Protokoll** (Seiten, Sortierung neueste zuerst, Filter nach Aktion, Suche, gesperrt ohne `ViewActivityLog` und ohne Anmeldung), Oberfläche auf Deutsch |
+| `test-admin.ps1` | Verwaltung über die API: Benutzerliste mit Suche/Sortierung/Seiten, Benutzer anlegen/ändern/löschen, doppelter Benutzername, Kennwortpflicht, Rollen anlegen/ändern/löschen samt Rechtekatalog, Schutz von Systemrollen, benutzten Rollen und des eigenen Kontos, Rechteprüfung für Nicht-Administratoren, Verwaltungsseiten mit und ohne Recht, **Kennwortwechsel je Benutzer** (Anmeldung führt zum Wechsel, Kennzeichen fällt danach weg), **Systemeinstellungen** lesen/speichern inkl. Begrenzung der Werte, sofort wirkender Mindestlänge und Sperre ohne `ManageSettings`, **Protokoll** (Seiten, Sortierung neueste zuerst, Filter nach Aktion, Suche, gesperrt ohne `ViewActivityLog` und ohne Anmeldung), Oberfläche auf Deutsch |
 | `test-storage.ps1` | Speicherorte anlegen inkl. Pfadprüfungen (relativ, fehlend, Datenverzeichnis, fehlender Name, doppelter Name), Rechtematrix je Rolle inkl. nachträglicher Erweiterung, Listing-API, Sortierung Ordner vor Dateien, ausgeblendete Symlinks nach außen, blockierte Pfadausbrüche, Sichtbarkeit je Rolle, API ohne Anmeldung gesperrt, **Speicherort auf der Containerwurzel `/`** mit unsichtbarem Datenverzeichnis, **Belegung für „Alle Speicherorte"** (`/api/fs/space`: lokaler Speicherort meldet Gesamt und Frei, Rechnung stimmig, unbekannter Speicherort 404, gesperrter Speicherort 404), **nur lesbarer Bind-Mount** (`:ro`: Listing 200, Ordner anlegen und Umbenennen 403 mit `read_only` statt 500) |
 | `test-search.ps1` | Suche nach Namen über mehrere Ebenen, Ordner als Treffer, Schreibweise egal, Suche ab einem Unterordner, Inhaltssuche mit Fundstelle als Textzeile, übersprungene Binärdateien, versteckte Dateien nur auf Wunsch, Fortschrittszählung, Abbruch, stückweises Nachladen der Treffer, zu kurze Eingabe, Inhaltssuche ohne Downloadrecht gesperrt, fremde Suche nicht lesbar |
 

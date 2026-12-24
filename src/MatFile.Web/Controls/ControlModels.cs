@@ -1,11 +1,5 @@
 namespace MatFile.Web.Controls;
 
-/// <summary>Spalte einer Tabelle. <paramref name="SortKey"/> macht die Spalte sortierbar.</summary>
-public record TableColumn(string Title, string? SortKey = null, string? CssClass = null, string? Width = null);
-
-/// <summary>Eintrag einer Tab-Leiste.</summary>
-public record TabItem(string Title, string Url, bool IsActive = false, string? Icon = null, int? Badge = null);
-
 /// <summary>Ergebnis einer seitenweisen Abfrage.</summary>
 public class PagedResult<T>
 {

@@ -42,14 +42,14 @@ $rootId = ($roots | Where-Object { $_.name -eq 'Sample' }).id
 $page = Invoke-WebRequest "$BaseUrl/" -WebSession $admin -UseBasicParsing
 Add-Result "Explorer ist die Startseite" ($page.BaseResponse.ResponseUri.AbsolutePath -eq '/') $page.BaseResponse.ResponseUri.AbsolutePath
 Add-Result "Explorer-Grundgeruest" (
-    $page.Content -match 'id="mfx-roots"' -and $page.Content -match 'id="mfx-tabs"' -and
-    $page.Content -match 'id="mfx-listing"' -and $page.Content -match 'js/explorer/explorer' -and
+    $page.Content -match 'id="mf-tree"' -and $page.Content -match 'id="mf-tabs"' -and
+    $page.Content -match 'id="mf-content"' -and $page.Content -match 'js/explorer/explorer' -and
     $page.Content -match 'css/explorer') ""
 
 # Die Module werden auch unter ihrem unversionierten Pfad ausgeliefert
 $module = Invoke-WebRequest "$BaseUrl/js/explorer/api.js" -WebSession $admin -UseBasicParsing
 Add-Result "ES-Module erreichbar" ([int]$module.StatusCode -eq 200 -and $module.Content -match 'export const api') ""
-Add-Result "Uebersetzungen eingebettet" ($page.Content -match 'window\.matfileText' -and $page.Content -match 'Favorites') ""
+Add-Result "Uebersetzungen eingebettet" ($page.Content -match 'id="mf-texts"' -and $page.Content -match 'Favorites') ""
 
 # --- Einstellungen --------------------------------------------------------
 $s = Api GET "$BaseUrl/api/settings" $admin
@@ -186,10 +186,12 @@ $forbidden = Api POST "$BaseUrl/api/roots" $tester @{
 Add-Result "Ohne Recht kein Speicherort" ($forbidden.Status -eq 403) "status=$($forbidden.Status)"
 
 $page = Invoke-WebRequest "$BaseUrl/" -WebSession $admin -UseBasicParsing
-Add-Result "Verwaltungsknopf nur mit Recht" ($page.Content -match 'id="mfx-more"' -and $page.Content -match 'manageRoots: true') ""
+Add-Result "Speicherorte anlegen nur mit Recht" (
+    $page.Content -match '/Admin/Locations/Edit' -and $page.Content -match '"manageRoots":true') ""
 
 $testerPage = Invoke-WebRequest "$BaseUrl/" -WebSession $tester -UseBasicParsing
-Add-Result "Ohne Recht kein Verwaltungsknopf" ($testerPage.Content -notmatch 'id="mfx-more"' -and $testerPage.Content -match 'manageRoots: false') ""
+Add-Result "Ohne Recht kein Anlegen" (
+    $testerPage.Content -notmatch '/Admin/Locations/Edit' -and $testerPage.Content -match '"manageRoots":false') ""
 
 Write-Host ""
 $failed = @($results | Where-Object { -not $_.OK })

@@ -1,0 +1,62 @@
+@page
+@model MatFile.Web.Pages.Admin.Users.EditModel
+@{
+    ViewData["Title"] = Model.Heading;
+    ViewData["Crumbs"] = new List<(string, string?)> { (L["Admin.Title"].Value, null), (L["Admin.Users"].Value, "/Admin/Users"), (Model.Heading, null) };
+    ViewData["Width"] = "narrow";
+}
+
+<form class="mat-form" method="post" novalidate>
+    <partial name="_MatFormSummary" model="ViewData.ModelState" />
+
+    @if (Model.IsLocked)
+    {
+        <div class="mat-alert mat-alert--warning" role="status">
+            @UiHtml.Icon("lock")
+            <div class="mat-alert__body">@L["User.LockedNow"]</div>
+            <button type="submit" class="mat-btn mat-btn--secondary mat-btn--sm" asp-page-handler="Unlock" asp-route-id="@Model.Id" formnovalidate>@L["User.Unlock"]</button>
+        </div>
+    }
+
+    <div class="mat-card">
+        <div class="mat-card__body mat-form">
+            <mat-field name="Username" label="@L["User.Username"]" value="@Model.Username" required autocomplete="off" msg-required="@L["User.Error.UsernameRequired"]" />
+            <mat-field name="DisplayName" label="@L["User.DisplayName"]" value="@Model.DisplayName" optional autocomplete="off" />
+            <mat-field name="Email" kind="email" label="@L["User.Email"]" value="@Model.Email" optional autocomplete="off" />
+            @if (Model.IsSelf)
+            {
+                @* Das eigene Konto lässt sich nicht abschalten; ein gesperrter Schalter schickt nichts mit. *@
+                <input type="hidden" name="IsActive" value="true" />
+            }
+            <mat-field name="IsActive" kind="switch" label="@L["User.IsActive"]" value="@Model.IsActive" disabled="@Model.IsSelf" />
+        </div>
+    </div>
+
+    <div class="mat-card">
+        <div class="mat-card__head">@UiHtml.Icon("lock")<h2 class="mat-card__title">@L["User.Password"]</h2></div>
+        <div class="mat-card__body mat-form">
+            <mat-field name="Password" kind="password" label="@L[Model.IsNew ? "User.Password" : "ChangePassword.New"]" required="@Model.IsNew" optional="@(!Model.IsNew)" autocomplete="new-password"
+                       hint="@(Model.IsNew ? L["ChangePassword.Hint", Model.MinPasswordLength].Value : L["User.PasswordKeep"].Value)" msg-required="@L["User.Error.PasswordRequired"]" />
+            <mat-field name="MustChangePassword" kind="switch" label="@L["User.MustChangePassword"]" value="@Model.MustChangePassword" />
+        </div>
+    </div>
+
+    <div class="mat-card">
+        <div class="mat-card__head">@UiHtml.Icon("shield")<h2 class="mat-card__title">@L["User.Roles"]</h2></div>
+        <div class="mat-card__body">
+            <fieldset class="mat-fieldset mf-choices">
+                <legend class="mat-sr-only">@L["User.Roles"]</legend>
+                @foreach (var role in Model.Roles)
+                {
+                    <label class="mat-choice">
+                        <input type="checkbox" name="RoleIds" value="@role.Id" checked="@Model.RoleIds.Contains(role.Id)" />
+                        <span><strong>@role.Name</strong>@if (!string.IsNullOrEmpty(role.Description)) { <small>@role.Description</small> }</span>
+                    </label>
+                }
+            </fieldset>
+        </div>
+    </div>
+
+    <mat-buttons save="@L["Common.Save"]" back="/Admin/Users" back-label="@L["Common.Back"]"
+                 delete-handler="@(Model.IsNew || Model.IsSelf ? null : "Delete")" delete-confirm="@L["User.DeleteQuestion", Model.Heading]" />
+</form>

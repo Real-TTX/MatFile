@@ -1,0 +1,12 @@
+{
+  "name": "matfile-ui-tests",
+  "private": true,
+  "type": "module",
+  "description": "Prüft die Oberfläche von MatFile in einem echten Browser gegen eine laufende Instanz.",
+  "scripts": {
+    "browser": "playwright-core install --only-shell chromium"
+  },
+  "devDependencies": {
+    "playwright-core": "^1.50.0"
+  }
+}
