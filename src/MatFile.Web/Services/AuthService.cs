@@ -22,6 +22,7 @@ public sealed class AuthService
     private readonly MatFileDbContext _db;
     private readonly PasswordHasher _hasher;
     private readonly MatFileConfigStore _config;
+    private readonly DeviceRevocation _devices;
     private readonly IStringLocalizer<SharedResource> _text;
     private readonly ILogger<AuthService> _logger;
 
@@ -29,12 +30,14 @@ public sealed class AuthService
         MatFileDbContext db,
         PasswordHasher hasher,
         MatFileConfigStore config,
+        DeviceRevocation devices,
         IStringLocalizer<SharedResource> text,
         ILogger<AuthService> logger)
     {
         _db = db;
         _hasher = hasher;
         _config = config;
+        _devices = devices;
         _text = text;
         _logger = logger;
     }
@@ -52,7 +55,7 @@ public sealed class AuthService
     }
 
     /// <summary>
-    /// Prüft Benutzername und Kennwort samt Kontosperre, beginnt aber noch keine Sitzung (<see cref="StartSessionAsync"/>):
+    /// Prüft Benutzername oder E-Mail-Adresse und Kennwort samt Kontosperre, beginnt aber noch keine Sitzung (<see cref="StartSessionAsync"/>):
     /// dazwischen verknüpft die Anmeldeseite ein Konto mit MatIdentity, wenn genau dieses Konto auf die Verknüpfung wartet.
     /// </summary>
     public async Task<LoginResult> CheckPasswordAsync(HttpContext http, string username, string password)
@@ -60,7 +63,7 @@ public sealed class AuthService
         var settings = _config.Settings;
         var now = DateTime.UtcNow;
 
-        var user = await _db.User.FirstOrDefaultAsync(u => u.Username == username);
+        var user = await FindBySignInNameAsync(username);
         if (user is null || !user.IsActive)
         {
             // Gleiche Meldung für alle Fälle, damit keine Benutzernamen ausgelesen werden können.
@@ -94,6 +97,27 @@ public sealed class AuthService
         await _db.SaveChangesAsync();
 
         return new LoginResult(true, MustChangePassword: user.MustChangePassword, UserId: user.Id);
+    }
+
+    /// <summary>
+    /// Das Konto zu dem, was jemand in das Feld der Anmeldung schreibt: der Benutzername, sonst die E-Mail-Adresse - die aber nur,
+    /// wenn genau ein aktives Konto sie hat (sie ist in MatFile nicht eindeutig).
+    /// </summary>
+    private async Task<User?> FindBySignInNameAsync(string name)
+    {
+        if (await _db.User.FirstOrDefaultAsync(u => u.Username == name) is { } user)
+        {
+            return user;
+        }
+
+        if (!name.Contains('@'))
+        {
+            return null;
+        }
+
+        var email = name.ToLowerInvariant();
+        var matches = await _db.User.Where(u => u.IsActive && u.Email != null && u.Email.ToLower() == email).Take(2).ToListAsync();
+        return matches.Count == 1 ? matches[0] : null;
     }
 
     /// <summary>
@@ -253,7 +277,7 @@ public sealed class AuthService
         user.PasswordHash = _hasher.Hash(newPassword);
         user.MustChangePassword = false;
 
-        // Andere Sitzungen beenden, die aktuelle bleibt bestehen.
+        // Andere Sitzungen und alle Geräte beenden, die aktuelle Sitzung bleibt bestehen.
         var sessionToken = http.User.GetSessionToken();
         var currentToken = sessionToken ?? Guid.Empty;
         var others = await _db.UserSession
@@ -262,6 +286,7 @@ public sealed class AuthService
         others.ForEach(s => s.IsRevoked = true);
 
         await _db.SaveChangesAsync();
+        await _devices.EndAllAsync(user.Id);
         await LogAsync(user.Id, "PasswordChanged", http);
 
         // Claims neu ausstellen, damit der Hinweis auf den Kennwortwechsel verschwindet.

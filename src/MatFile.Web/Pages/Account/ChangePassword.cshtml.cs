@@ -23,6 +23,10 @@ public class ChangePasswordModel : PageModel
     [BindProperty]
     public PasswordInput Input { get; set; } = new();
 
+    /// <summary>Wohin es nach dem Wechsel geht (etwa zurück zur Frage, ob ein Gerät verbunden werden darf).</summary>
+    [BindProperty(SupportsGet = true)]
+    public string? ReturnUrl { get; set; }
+
     public string? ErrorMessage { get; private set; }
     public bool MustChange => User.RequiresPasswordChange();
     public int MinPasswordLength => _config.Settings.MinPasswordLength;
@@ -60,6 +64,6 @@ public class ChangePasswordModel : PageModel
 
         // Weiter in die App: nach einem erzwungenen Wechsel gäbe es von dieser Seite sonst keinen Weg hinaus.
         TempData["Flash"] = _text["ChangePassword.Success"].Value;
-        return Redirect("/");
+        return Redirect(!string.IsNullOrEmpty(ReturnUrl) && Url.IsLocalUrl(ReturnUrl) ? ReturnUrl : "/");
     }
 }

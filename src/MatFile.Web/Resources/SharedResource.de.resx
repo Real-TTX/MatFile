@@ -63,16 +63,18 @@
   <data name="Common.Back"><value>Zurück</value></data>
 
   <data name="Layout.ChangePassword"><value>Kennwort</value></data>
+  <data name="Layout.Devices"><value>Geräte</value></data>
+  <data name="Devices.Subtitle"><value>Apps, die mit deinem Konto verbunden sind.</value></data>
   <data name="Layout.Logout"><value>Abmelden</value></data>
 
   <data name="Login.Title"><value>Anmelden</value></data>
   <data name="Login.Subtitle"><value>Bitte mit dem lokalen Konto anmelden.</value></data>
-  <data name="Login.Username"><value>Benutzername</value></data>
+  <data name="Login.Username"><value>E-Mail oder Benutzername</value></data>
   <data name="Login.Password"><value>Kennwort</value></data>
   <data name="Login.Submit"><value>Anmelden</value></data>
-  <data name="Login.UsernameRequired"><value>Bitte den Benutzernamen eingeben.</value></data>
+  <data name="Login.UsernameRequired"><value>Bitte die E-Mail-Adresse oder den Benutzernamen eingeben.</value></data>
   <data name="Login.PasswordRequired"><value>Bitte das Kennwort eingeben.</value></data>
-  <data name="Login.Invalid"><value>Benutzername oder Kennwort ist falsch.</value></data>
+  <data name="Login.Invalid"><value>E-Mail, Benutzername oder Kennwort ist falsch.</value></data>
   <data name="Login.Locked"><value>Das Konto ist gesperrt. Bitte in {0} Minute(n) erneut versuchen.</value></data>
   <data name="Login.LinkExplain"><value>Du hast dich über MatIdentity angemeldet, und hier gibt es schon ein Konto mit deiner E-Mail-Adresse oder deinem Benutzernamen.</value></data>
   <data name="Login.LinkHow"><value>Melde dich einmal mit Benutzername und Kennwort dieses Kontos an, um es mit MatIdentity zu verbinden. Danach meldet dich MatIdentity direkt an. Ein anderes Konto verbindet nichts.</value></data>
@@ -428,6 +430,8 @@
   <data name="Explorer.ActionExtract"><value>Entpackt</value></data>
   <data name="Explorer.ActionEdit"><value>Bearbeitet</value></data>
   <data name="Explorer.ActionLoginMatIdentity"><value>Über MatIdentity angemeldet</value></data>
+  <data name="Explorer.ActionDeviceConnected"><value>Gerät verbunden</value></data>
+  <data name="Explorer.ActionDeviceDisconnected"><value>Gerät getrennt</value></data>
   <data name="Explorer.ActionLogoutMatIdentity"><value>Von MatIdentity abgemeldet</value></data>
   <data name="Explorer.ActionLinkedMatIdentity"><value>Mit MatIdentity verknüpft</value></data>
   <data name="Explorer.ActionUserCreatedMatIdentity"><value>Benutzer über MatIdentity angelegt</value></data>

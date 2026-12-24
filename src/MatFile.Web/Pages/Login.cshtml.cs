@@ -148,7 +148,7 @@ public class LoginModel : PageModel
 
         if (result.MustChangePassword)
         {
-            return RedirectToPage("/Account/ChangePassword");
+            return RedirectToPage("/Account/ChangePassword", new { returnUrl = SafeReturnUrl() });
         }
 
         return Redirect(SafeReturnUrl());

@@ -33,7 +33,7 @@ $r2 = Invoke-WebRequest "$BaseUrl/Login" -Method Post -WebSession $session -UseB
     'Input.Username'           = 'admin'
     'Input.Password'           = 'definitiv-falsch'
 }
-Add-Result "Falsches Kennwort abgelehnt" ($r2.Content -match 'Username or password is incorrect') ""
+Add-Result "Falsches Kennwort abgelehnt" ($r2.Content -match 'username or password is incorrect') ""
 
 # 3. Richtiges Kennwort -> erzwungener Kennwortwechsel
 $token = Get-Token $r2.Content

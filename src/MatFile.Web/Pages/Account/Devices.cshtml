@@ -1,0 +1,19 @@
+@page
+@addTagHelper MatPlatform.MatDevicesTagHelper, MatFile.Web
+@{
+    ViewData["Title"] = L["Layout.Devices"].Value;
+    ViewData["PageSub"] = L["Devices.Subtitle"].Value;
+    ViewData["Width"] = "narrow";
+}
+
+@section Nav {
+    <nav class="mat-nav__scroll" aria-label="@L["Shell.Menu"]">
+        <ul class="mat-nav__list">
+            <li><a class="mat-nav__item" href="/">@UiHtml.Icon("folder")<span>@L["Shell.Files"]</span></a></li>
+            <li><a class="mat-nav__item" href="/Account/ChangePassword">@UiHtml.Icon("lock")<span>@L["Layout.ChangePassword"]</span></a></li>
+            <li><a class="mat-nav__item is-active" href="/Account/Devices" aria-current="page">@UiHtml.Icon("smartphone")<span>@L["Layout.Devices"]</span></a></li>
+        </ul>
+    </nav>
+}
+
+<mat-devices />

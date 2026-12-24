@@ -97,6 +97,23 @@ public class UserSession : EntityBase
     public string? IdentitySessionId { get; set; }
 }
 
+/// <summary>
+/// Ein Gerät, das sich über den Browser angemeldet hat (die iPhone-App): sein Schlüssel gilt, bis die Person es trennt oder ihr Konto endet.
+/// Es hat die Rechte seiner Person, bei jeder Anfrage neu gelesen (<see cref="Services.DeviceStore"/>).
+/// </summary>
+public class UserDevice : EntityBase
+{
+    public long UserId { get; set; }
+    public User? User { get; set; }
+    /// <summary>Der SHA-256 des Schlüssels; den Schlüssel selbst kennt nur das Gerät.</summary>
+    public string KeyHash { get; set; } = string.Empty;
+    /// <summary>Wie sich das Programm nennt (<c>matdrive-ios</c>).</summary>
+    public string Client { get; set; } = string.Empty;
+    public string DeviceName { get; set; } = string.Empty;
+    public DateTime? LastUsedDate { get; set; }
+    public string? LastIpAddress { get; set; }
+}
+
 // ---------------------------------------------------------------- Speicherorte
 
 public enum StorageType

@@ -1,4 +1,4 @@
-// MatPlatform 2.6.0 – a copy from MatDesign, do not edit here
+// MatPlatform 2.8.0 – a copy from MatDesign, do not edit here
 using System.Security.Claims;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authentication.Cookies;

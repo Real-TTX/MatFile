@@ -31,6 +31,7 @@ public class MatFileDbContext : DbContext
     public DbSet<Role> Role => Set<Role>();
     public DbSet<UserRole> UserRole => Set<UserRole>();
     public DbSet<UserSession> UserSession => Set<UserSession>();
+    public DbSet<UserDevice> UserDevice => Set<UserDevice>();
     public DbSet<StorageRoot> StorageRoot => Set<StorageRoot>();
     public DbSet<RootAccess> RootAccess => Set<RootAccess>();
     public DbSet<Bookmark> Bookmark => Set<Bookmark>();
@@ -89,6 +90,17 @@ public class MatFileDbContext : DbContext
             e.Property(x => x.UserAgent).HasMaxLength(512);
             e.Property(x => x.IdentitySessionId).HasMaxLength(256);
             e.HasIndex(x => x.IdentitySessionId);
+        });
+
+        model.Entity<UserDevice>(e =>
+        {
+            e.HasIndex(x => x.KeyHash).IsUnique();
+            e.HasIndex(x => x.UserId);
+            e.Property(x => x.KeyHash).HasMaxLength(64).IsRequired();
+            e.Property(x => x.Client).HasMaxLength(40).IsRequired();
+            e.Property(x => x.DeviceName).HasMaxLength(80).IsRequired();
+            e.Property(x => x.LastIpAddress).HasMaxLength(64);
+            e.HasOne(x => x.User).WithMany().HasForeignKey(x => x.UserId).OnDelete(DeleteBehavior.Cascade);
         });
 
         model.Entity<StorageRoot>(e =>

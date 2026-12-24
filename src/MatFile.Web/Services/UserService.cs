@@ -31,6 +31,7 @@ public sealed class UserService
     private readonly MatFileDbContext _db;
     private readonly PasswordHasher _hasher;
     private readonly MatFileConfigStore _config;
+    private readonly DeviceRevocation _devices;
     private readonly IStringLocalizer<SharedResource> _text;
     private readonly ILogger<UserService> _logger;
 
@@ -38,12 +39,14 @@ public sealed class UserService
         MatFileDbContext db,
         PasswordHasher hasher,
         MatFileConfigStore config,
+        DeviceRevocation devices,
         IStringLocalizer<SharedResource> text,
         ILogger<UserService> logger)
     {
         _db = db;
         _hasher = hasher;
         _config = config;
+        _devices = devices;
         _text = text;
         _logger = logger;
     }
@@ -461,7 +464,7 @@ public sealed class UserService
 
         await UpdateRolesAsync(user, roleIds);
 
-        // Laufende Sitzungen enden sofort, wenn das Konto deaktiviert wird oder jemand anders ein neues Kennwort setzt.
+        // Laufende Sitzungen und Geräte enden sofort, wenn das Konto deaktiviert wird oder jemand anders ein neues Kennwort setzt.
         if (!isActive || (!string.IsNullOrEmpty(newPassword) && user.Id != currentUserId))
         {
             await RevokeSessionsAsync(user.Id);
@@ -537,6 +540,8 @@ public sealed class UserService
 
     private async Task RevokeSessionsAsync(long userId)
     {
+        await _devices.EndAllAsync(userId);
+
         var sessions = await _db.UserSession.Where(s => s.UserId == userId && !s.IsRevoked).ToListAsync();
         if (sessions.Count == 0)
         {

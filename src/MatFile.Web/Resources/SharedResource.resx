@@ -63,16 +63,18 @@
   <data name="Common.Back"><value>Back</value></data>
 
   <data name="Layout.ChangePassword"><value>Password</value></data>
+  <data name="Layout.Devices"><value>Devices</value></data>
+  <data name="Devices.Subtitle"><value>Apps that are connected to your account.</value></data>
   <data name="Layout.Logout"><value>Sign out</value></data>
 
   <data name="Login.Title"><value>Sign in</value></data>
   <data name="Login.Subtitle"><value>Please sign in with your local account.</value></data>
-  <data name="Login.Username"><value>Username</value></data>
+  <data name="Login.Username"><value>E-mail or username</value></data>
   <data name="Login.Password"><value>Password</value></data>
   <data name="Login.Submit"><value>Sign in</value></data>
-  <data name="Login.UsernameRequired"><value>Please enter your username.</value></data>
+  <data name="Login.UsernameRequired"><value>Please enter your e-mail address or username.</value></data>
   <data name="Login.PasswordRequired"><value>Please enter your password.</value></data>
-  <data name="Login.Invalid"><value>Username or password is incorrect.</value></data>
+  <data name="Login.Invalid"><value>E-mail, username or password is incorrect.</value></data>
   <data name="Login.Locked"><value>The account is locked. Please try again in {0} minute(s).</value></data>
   <data name="Login.LinkExplain"><value>You signed in with MatIdentity, and an account with your e-mail address or user name already exists here.</value></data>
   <data name="Login.LinkHow"><value>Sign in once with the user name and password of that account to connect it with MatIdentity. After that MatIdentity signs you in directly. Another account connects nothing.</value></data>
@@ -428,6 +430,8 @@
   <data name="Explorer.ActionExtract"><value>Extracted</value></data>
   <data name="Explorer.ActionEdit"><value>Edited</value></data>
   <data name="Explorer.ActionLoginMatIdentity"><value>Signed in through MatIdentity</value></data>
+  <data name="Explorer.ActionDeviceConnected"><value>Device connected</value></data>
+  <data name="Explorer.ActionDeviceDisconnected"><value>Device disconnected</value></data>
   <data name="Explorer.ActionLogoutMatIdentity"><value>Signed out by MatIdentity</value></data>
   <data name="Explorer.ActionLinkedMatIdentity"><value>Linked with MatIdentity</value></data>
   <data name="Explorer.ActionUserCreatedMatIdentity"><value>User created through MatIdentity</value></data>

@@ -156,6 +156,7 @@
             <div><strong>@name</strong><small>@User.Identity?.Name</small></div>
         </div>
         <a class="mat-menu__item" role="menuitem" href="/Account/ChangePassword">@UiHtml.Icon("lock")<span>@L["Layout.ChangePassword"]</span></a>
+        <a class="mat-menu__item" role="menuitem" href="/Account/Devices">@UiHtml.Icon("smartphone")<span>@L["Layout.Devices"]</span></a>
         @if (isExplorer)
         {
             <button type="button" class="mat-menu__item" role="menuitem" data-mf-shortcuts>@UiHtml.Icon("keyboard")<span>@L["Explorer.Keys.Title"]</span></button>

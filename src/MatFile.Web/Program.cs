@@ -36,6 +36,7 @@ builder.Services.AddDbContext<MatFileDbContext>((serviceProvider, options) =>
     options.UseSqlite(paths.ConnectionString)
            .AddInterceptors(serviceProvider.GetRequiredService<AuditInterceptor>()));
 
+builder.Services.AddScoped<DeviceRevocation>();
 builder.Services.AddScoped<AuthService>();
 builder.Services.AddScoped<UserService>();
 builder.Services.AddScoped<RoleService>();
@@ -123,6 +124,14 @@ builder.Services.AddAuthentication(MatFileClaims.AuthenticationScheme)
         options.CookieScheme = MatFileClaims.AuthenticationScheme;
         options.LoginPath = "/Login";
         options.AccessDeniedPath = "/Login?local=1&denied=1";
+    })
+    // Geräte (die iPhone-App) melden sich über den Browser an und bekommen einen eigenen Schlüssel; er gilt nur unter /api/apps.
+    .AddMatDeviceSignIn<DeviceStore>(options =>
+    {
+        options.AppName = "MatFile";
+        options.PagePath = "/Account/Devices";
+        options.Clients["matdrive-ios"] = "MatDrive (iOS)";
+        options.PublicUrl = _ => platform.AppPublicUrl;
     });
 
 builder.Services.AddAuthorizationBuilder()
@@ -271,6 +280,8 @@ app.MapActivityEndpoints();
 // Neben MatFiles eigener API unter /api/...: keine Route überschneidet sich (/api/fs, /api/jobs, /api/settings, ... gegen
 // /api, /api/health, /api/state, /api/configure, /api/actions).
 app.MapMatPlatform();
+// Für Apps auf anderen Geräten: die Anmeldung eines Geräts und die feste Schnittstelle zu den Dateien.
+app.MapMatDeviceSignIn();
 
 app.MapGet("/healthz", (AppInfo info, MatFilePaths matFilePaths, MatFileDbContext db) =>
 {
