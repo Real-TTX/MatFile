@@ -42,5 +42,11 @@ public interface IStorageProvider
     /// </summary>
     bool CanMove(string sourcePath, string targetPath) => true;
 
+    /// <summary>
+    /// Stehen die Einträge dieses Ordners fest? So ist es bei den Freigaben eines SMB-Servers:
+    /// dort lässt sich nichts anlegen, umbenennen oder löschen.
+    /// </summary>
+    bool HasFixedEntries(string? relativePath) => false;
+
     Task DeleteAsync(string relativePath, CancellationToken cancellationToken = default);
 }

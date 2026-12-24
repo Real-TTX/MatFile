@@ -70,6 +70,8 @@ public sealed class SmbStorageProvider : IStorageProvider, IStorageSpace
     /// </summary>
     private bool ServerMode => string.IsNullOrWhiteSpace(_settings.Share);
 
+    public bool HasFixedEntries(string? relativePath) => ServerMode && PathGuard.Normalize(relativePath).Length == 0;
+
     /// <summary>Zerlegt einen Pfad in Freigabe und den Rest innerhalb der Freigabe.</summary>
     private (string Share, string Path) Split(string? relativePath)
     {
@@ -237,6 +239,11 @@ public sealed class SmbStorageProvider : IStorageProvider, IStorageSpace
                 throw StorageException.NotFound(path);
             case NTStatus.STATUS_OBJECT_NAME_COLLISION:
                 throw StorageException.Conflict(path);
+            case NTStatus.STATUS_OBJECT_NAME_INVALID:
+                // Zeichen wie ":" oder "?" nimmt Windows nicht an.
+                throw StorageException.InvalidName(path);
+            case NTStatus.STATUS_DISK_FULL:
+                throw StorageException.SpaceFull();
             case NTStatus.STATUS_ACCESS_DENIED:
             case NTStatus.STATUS_LOGON_FAILURE:
                 throw StorageException.AccessDenied();
@@ -718,14 +725,15 @@ public sealed class SmbStorageProvider : IStorageProvider, IStorageSpace
         }
 
         public override bool CanRead => true;
-        public override bool CanSeek => false;
+        // Gelesen wird ohnehin mit Angabe der Stelle - so kostet ein Bereich aus der Mitte nur sich selbst.
+        public override bool CanSeek => true;
         public override bool CanWrite => false;
         public override long Length { get; }
 
         public override long Position
         {
             get => _position;
-            set => throw new NotSupportedException();
+            set => _position = value >= 0 ? value : throw new IOException("Negative position.");
         }
 
         public override void Flush()
@@ -758,7 +766,13 @@ public sealed class SmbStorageProvider : IStorageProvider, IStorageSpace
             return data.Length;
         }
 
-        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => Position = origin switch
+        {
+            SeekOrigin.Begin => offset,
+            SeekOrigin.Current => _position + offset,
+            _ => Length + offset
+        };
+
         public override void SetLength(long value) => throw new NotSupportedException();
         public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
 

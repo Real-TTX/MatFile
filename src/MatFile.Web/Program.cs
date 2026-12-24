@@ -44,7 +44,10 @@ builder.Services.AddScoped<StorageRootService>();
 builder.Services.AddScoped<ExplorerStateService>();
 builder.Services.AddScoped<FileOperationService>();
 builder.Services.AddScoped<ActivityLogService>();
+builder.Services.AddSingleton<UploadLocks>();
 builder.Services.AddScoped<UploadService>();
+builder.Services.AddHostedService<UploadSweeper>();
+builder.Services.AddScoped<AppFiles>();
 builder.Services.AddSingleton<JobService>();
 builder.Services.AddHostedService<JobRunner>();
 builder.Services.AddSingleton<SearchService>();
@@ -196,10 +199,15 @@ builder.Services.AddRateLimiter(options =>
         });
     });
 
-    options.OnRejected = (context, _) =>
+    options.OnRejected = async (context, _) =>
     {
         context.HttpContext.Response.Headers.RetryAfter = "60";
-        return ValueTask.CompletedTask;
+
+        // Eine App bekommt auch hier ihren Satz als JSON.
+        if (context.HttpContext.Request.Path.StartsWithSegments("/api/apps"))
+        {
+            await AppEndpoints.TooManyRequestsAsync(context.HttpContext);
+        }
     };
 });
 
@@ -230,9 +238,10 @@ if (!app.Environment.IsDevelopment())
 
 app.UseStatusCodePagesWithReExecute("/Error", "?code={0}");
 app.UseRouting();
+// Vor der Bremse: auch wer abgewiesen wird, bekommt den Satz in seiner Sprache.
+app.UseRequestLocalization();
 // Nach UseRouting: die Grenze der anonymen Plattform-Endpunkte (/api, /api/health) hängt am Endpunkt.
 app.UseRateLimiter();
-app.UseRequestLocalization();
 app.UseAuthentication();
 app.UseAuthorization();
 
@@ -282,6 +291,7 @@ app.MapActivityEndpoints();
 app.MapMatPlatform();
 // Für Apps auf anderen Geräten: die Anmeldung eines Geräts und die feste Schnittstelle zu den Dateien.
 app.MapMatDeviceSignIn();
+app.MapAppEndpoints();
 
 app.MapGet("/healthz", (AppInfo info, MatFilePaths matFilePaths, MatFileDbContext db) =>
 {

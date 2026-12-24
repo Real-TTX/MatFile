@@ -51,7 +51,8 @@ public sealed class FileOperationService
 
     // ---------------------------------------------------------------- Sofortige Aktionen
 
-    public async Task<StorageEntry> CreateFolderAsync(long userId, long rootId, string? parentPath, string name)
+    /// <param name="device">Das Gerät, von dem die Aktion kommt, für das Protokoll; null: der Browser.</param>
+    public async Task<StorageEntry> CreateFolderAsync(long userId, long rootId, string? parentPath, string name, string? device = null)
     {
         var access = await RequireAsync(userId, rootId, p => p.CanWrite);
 
@@ -61,7 +62,7 @@ public sealed class FileOperationService
         }
 
         var entry = await access.Provider.CreateDirectoryAsync(PathGuard.Combine(parentPath, name.Trim()));
-        await LogAsync(userId, "CreateFolder", rootId, entry.Path);
+        await LogAsync(userId, "CreateFolder", rootId, entry.Path, OfDevice(device));
         return entry;
     }
 
@@ -132,21 +133,67 @@ public sealed class FileOperationService
             new { mode = PermissionMode.ToText(mode) });
     }
 
-    public async Task<StorageEntry> RenameAsync(long userId, long rootId, string path, string newName)
+    public async Task<StorageEntry> RenameAsync(long userId, long rootId, string path, string newName, string? device = null)
     {
         var access = await RequireAsync(userId, rootId, p => p.CanWrite);
 
-        var entry = await access.Provider.RenameAsync(path, newName.Trim());
-        await LogAsync(userId, "Rename", rootId, entry.Path);
+        var entry = await RenameEntryAsync(access.Provider, PathGuard.Normalize(path), newName.Trim());
+        await LogAsync(userId, "Rename", rootId, entry.Path, OfDevice(device));
         return entry;
+    }
+
+    /// <summary>
+    /// Auch aus "foto.jpg" darf "Foto.jpg" werden. Wo Groß- und Kleinschreibung nicht zählt (SMB, Windows), steht dem neuen Namen
+    /// der Eintrag selbst im Weg - dann geht es über einen Zwischennamen.
+    /// </summary>
+    private static async Task<StorageEntry> RenameEntryAsync(IStorageProvider provider, string path, string newName)
+    {
+        try
+        {
+            return await provider.RenameAsync(path, newName);
+        }
+        catch (StorageException exception) when (exception.Code == "conflict")
+        {
+            var parent = PathGuard.GetParent(path);
+            var oldName = path[(path.LastIndexOf('/') + 1)..];
+
+            if (oldName == newName
+                || !string.Equals(oldName, newName, StringComparison.OrdinalIgnoreCase)
+                || (await provider.ListAsync(parent)).Entries.Any(entry => entry.Name == newName))
+            {
+                throw;
+            }
+
+            var between = $".{Guid.NewGuid():N}.matfile-rename";
+            await provider.RenameAsync(path, between);
+
+            try
+            {
+                return await provider.RenameAsync(PathGuard.Combine(parent, between), newName);
+            }
+            catch
+            {
+                await provider.RenameAsync(PathGuard.Combine(parent, between), oldName);
+                throw;
+            }
+        }
+    }
+
+    /// <summary>Löscht einen Eintrag sofort, für immer. Ordner mit viel Inhalt gehören in einen Job.</summary>
+    public async Task DeleteAsync(long userId, long rootId, string path, string? device = null)
+    {
+        var access = await RequireAsync(userId, rootId, p => p.CanDelete);
+
+        await access.Provider.DeleteAsync(path);
+        await LogAsync(userId, "Delete", rootId, path, OfDevice(device));
     }
 
     // ---------------------------------------------------------------- Jobs anlegen
 
-    public async Task<JobTask> EnqueueDeleteAsync(long userId, long rootId, string[] paths)
+    public async Task<JobTask> EnqueueDeleteAsync(long userId, long rootId, string[] paths, string? device = null)
     {
         await RequireAsync(userId, rootId, p => p.CanDelete);
-        return await _jobs.CreateAsync(_db, userId, JobType.Delete, new JobPayload(rootId, paths));
+        return await _jobs.CreateAsync(_db, userId, JobType.Delete, new JobPayload(rootId, paths, Device: device));
     }
 
     public async Task<JobTask> EnqueueTransferAsync(
@@ -194,6 +241,10 @@ public sealed class FileOperationService
 
         return newest.Concat(active).DistinctBy(j => j.Id).OrderByDescending(j => j.Id).Select(JobService.ToView).ToList();
     }
+
+    /// <summary>Ein Job des Benutzers mit seinem Stand von jetzt; ein fremder ist keiner.</summary>
+    public Task<JobTask?> FindJobAsync(long userId, Guid token)
+        => _db.JobTask.AsNoTracking().FirstOrDefaultAsync(j => j.Token == token && j.UserId == userId);
 
     /// <summary>
     /// Bricht einen Job des Benutzers ab: ein wartender wird verworfen, ein laufender angehalten.
@@ -259,7 +310,7 @@ public sealed class FileOperationService
         {
             ct.ThrowIfCancellationRequested();
             await access.Provider.DeleteAsync(path, ct);
-            await LogAsync(userId, "Delete", payload.SourceRootId, path);
+            await LogAsync(userId, "Delete", payload.SourceRootId, path, OfDevice(payload.Device));
             await report(++done, total);
         }
     }
@@ -505,7 +556,7 @@ public sealed class FileOperationService
     }
 
     /// <summary>Hängt " (2)", " (3)" an, bis der Pfad frei ist.</summary>
-    private static async Task<string> UniquePathAsync(IStorageProvider provider, string path, CancellationToken ct)
+    public static async Task<string> UniquePathAsync(IStorageProvider provider, string path, CancellationToken ct)
     {
         if (await provider.GetAsync(path, ct) is null)
         {
@@ -514,7 +565,8 @@ public sealed class FileOperationService
 
         var parent = PathGuard.GetParent(path) ?? string.Empty;
         var name = path[(path.LastIndexOf('/') + 1)..];
-        var extension = Path.GetExtension(name);
+        // ".profil" hat keine Endung, es fängt nur mit einem Punkt an.
+        var extension = name.LastIndexOf('.') > 0 ? Path.GetExtension(name) : string.Empty;
         var stem = extension.Length > 0 ? name[..^extension.Length] : name;
 
         for (var i = 2; i < 1000; i++)
@@ -544,6 +596,9 @@ public sealed class FileOperationService
 
     /// <summary>Protokolliert das Bearbeiten einer Textdatei im Editor.</summary>
     public Task LogEditAsync(long userId, long rootId, string path) => LogAsync(userId, "Edit", rootId, path);
+
+    /// <summary>Was das Protokoll über das Gerät festhält, wie bei der Geräteanmeldung.</summary>
+    private static object? OfDevice(string? device) => device is null ? null : new { device };
 
     private Task LogAsync(long userId, string action, long rootId, string path, string? source = null)
         => LogAsync(userId, action, rootId, path, source is null ? null : new { source });

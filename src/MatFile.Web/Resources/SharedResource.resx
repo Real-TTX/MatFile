@@ -517,4 +517,26 @@
   <data name="Explorer.UploadFolder"><value>Upload folder</value></data>
   <data name="Explorer.UploadMany"><value>{0} files</value></data>
   <data name="Explorer.UploadProgress"><value>{0} of {1}</value></data>
+  <data name="Apps.NotFound"><value>This file or folder does not exist (any more).</value></data>
+  <data name="Apps.UploadNotFound"><value>This upload does not exist (any more).</value></data>
+  <data name="Apps.JobNotFound"><value>This job does not exist (any more).</value></data>
+  <data name="Apps.UnknownCall"><value>MatFile does not know this call.</value></data>
+  <data name="Apps.NotAllowed"><value>You do not have the right to do this.</value></data>
+  <data name="Apps.ReadOnly"><value>This storage location is read-only.</value></data>
+  <data name="Apps.LocationFixed"><value>A storage location cannot be renamed or deleted here.</value></data>
+  <data name="Apps.LevelFixed"><value>Nothing can be changed at this level.</value></data>
+  <data name="Apps.NameTaken"><value>This name already exists here.</value></data>
+  <data name="Apps.NameInvalid"><value>Please choose another name.</value></data>
+  <data name="Apps.ParentMissing"><value>Please choose a folder.</value></data>
+  <data name="Apps.ValueInvalid"><value>The request cannot be read.</value></data>
+  <data name="Apps.SizeInvalid"><value>The size of the file is missing or wrong.</value></data>
+  <data name="Apps.UploadGap"><value>A piece before this one is missing.</value></data>
+  <data name="Apps.UploadIncomplete"><value>The file did not arrive completely.</value></data>
+  <data name="Apps.TooLarge"><value>This file is larger than allowed.</value></data>
+  <data name="Apps.PieceTooLarge"><value>This piece is larger than allowed.</value></data>
+  <data name="Apps.RangeInvalid"><value>The file does not reach that far.</value></data>
+  <data name="Apps.SpaceFull"><value>There is no space left here.</value></data>
+  <data name="Apps.Unavailable"><value>This storage location does not answer right now.</value></data>
+  <data name="Apps.TooManyRequests"><value>Too many requests. Please try again in a minute.</value></data>
+  <data name="Apps.Failed"><value>That did not work. Please try again.</value></data>
 </root>

@@ -52,21 +52,22 @@ all; `maxFileBytes` is missing when there is no limit. An app shows a button onl
 
 - `id` is opaque: hand it back as it came. It names a place, not a file: after a rename the item has another one. An id that leads nowhere is a `404`.
 - `eTag` (files only, with its quotes) is made of size and time of the last change; there is no checksum.
-- `location` is the path of the folder the item lies in, beginning with the name of the storage location.
+- `size`, `contentType` and `eTag` belong to files. `modifiedAt` is missing where nobody was asked for it: at a storage location and at the `folder` of a list.
+- `location` is the path of the folder the item lies in, beginning with the name of the storage location; `/` for a storage location itself.
 - `can` stands in a list and in the answer of a single item: what the person may do **there** – some of `download`, `upload`, `createFolder`, `rename`, `delete`.
 
 | Call | Notes |
 |---|---|
-| `GET /items?parentId=&sort=&descending=&offset=&limit=` | `{folder?, items, total, offset, limit, can}`. `sort`: `Name` (default), `Modified`, `Size`, `Type`; folders always come first. `limit` 1–500, default 200. Without `parentId`: the storage locations the person may see, in their own order, as folders, with an empty `can`. Hidden files are left out |
+| `GET /items?parentId=&sort=&descending=&offset=&limit=` | `{folder?, items, total, offset, limit, can}`. `sort`: `Name` (default), `Modified`, `Size`, `Type`; folders always come first. `limit` 1–500, default 200 (what lies outside becomes the nearest). Without `parentId`: the storage locations the person may see, in their own order, as folders, with an empty `can`. Hidden files are left out |
 | `GET /items/{id}` | the item, with `can` |
-| `GET /items/{id}/content` | the bytes; `ETag`, `Last-Modified`, `If-None-Match` (`304`), ranges with `If-Range` |
+| `GET /items/{id}/content` | the bytes; `ETag`, `Last-Modified`, `If-None-Match` (`304`), ranges with `If-Range`; `HEAD` answers the same without the bytes |
 | `POST /folders` `{parentId, name}` | `201` the folder |
 | `POST /items/{id}/rename` `{name}` | the item with its new id |
 | `DELETE /items/{id}` | for good. `204` when it is done; a folder that takes longer: `202 {id, status, percent}`, then `GET /jobs/{id}` |
 | `GET /jobs/{id}` | `{id, status, percent, message?}`, `status`: `Pending`, `Running`, `Completed`, `Failed`, `Cancelled` |
-| `GET /search?q=&parentId=&offset=&limit=` | `{items, total, offset, limit, isPartial}`: names that contain `q`, below a folder or in every location the person may see. `isPartial`: the search stopped early (time or number), there may be more |
+| `GET /search?q=&parentId=&offset=&limit=` | `{items, total, offset, limit, isPartial}`: names that contain `q`, below a folder or in every location the person may see. `isPartial`: the search stopped early (time or number), or a location did not answer: there may be more |
 
-A storage location itself cannot be renamed or deleted here (`403`).
+A storage location itself cannot be renamed or deleted here (`403`); neither can the shares of an SMB server that is connected as a whole, and nothing can be created beside them.
 
 ### Uploading
 
@@ -76,8 +77,10 @@ A file never replaces another one. `onConflict`: `Fail` (default, `409`) or `Ren
 - **In pieces** (`chunkBytes` each, at most twice that):
   1. `POST /uploads` `{size, parentId, name, onConflict}` → `201 {id, size, received, chunkBytes, expiresAt}`. A taken name and a file that is too large are refused here already.
   2. `PUT /uploads/{id}/chunk?offset=` with the bytes → the same state. A piece that arrived already does no harm, of one that arrived in part the rest is taken; a gap is a `400`
-     with `field: "offset"`.
-  3. `POST /uploads/{id}/finish` → `201` the item. Asked again after a lost answer it says the same item once more.
-  - `GET /uploads/{id}` after a break: `received` says where to go on. `DELETE /uploads/{id}` gives it up. An upload is kept for 24 hours.
+     with `field: "offset"`, more bytes than announced a `400` with `field: "size"`, and nothing of that piece counts.
+  3. `POST /uploads/{id}/finish` → `201` the item. Asked again after a lost answer it says the same item once more. While bytes are missing it is a `400` with `field: "offset"`.
+     If the name was taken meanwhile (`409`) or the location has no space (`507`), the upload stays and `finish` can be asked again.
+  - `GET /uploads/{id}` after a break: `received` says where to go on. `DELETE /uploads/{id}` gives it up. An upload is kept for 24 hours after its last piece
+    (`expiresAt`).
 
 A file appears in its folder only when it is complete.

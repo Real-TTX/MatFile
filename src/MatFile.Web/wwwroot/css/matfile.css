@@ -142,6 +142,7 @@ button.mat-nav__item--primary:active { background: var(--mat-accent-active); }
 @media (max-width: 720px) { .mat-table .mf-right { width: 100%; text-align: right; } }
 
 .mf-activity-path { color: var(--mat-text-muted); font-family: var(--mat-mono); font-size: var(--mat-fs-xs); overflow-wrap: anywhere; }
+.mf-activity-who small { display: block; color: var(--mat-text-muted); }
 
 .mf-about { display: flex; align-items: center; gap: var(--mat-space-4); }
 .mf-about img { flex: none; width: 48px; height: 48px; }

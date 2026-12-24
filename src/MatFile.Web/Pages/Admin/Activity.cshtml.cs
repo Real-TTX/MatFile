@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Text.Json;
 using MatFile.Web.Services;
 using MatUi.Razor;
 using Microsoft.Extensions.Localization;
@@ -52,6 +53,29 @@ public sealed class ActivityModel(ActivityLogService activity, IStringLocalizer<
     {
         var label = _text["Explorer.Action" + action];
         return label.ResourceNotFound ? action : label.Value;
+    }
+
+    /// <summary>Das Gerät, von dem die Aktion kam; null: aus dem Browser.</summary>
+    public static string? DeviceOf(ActivityItem item)
+    {
+        if (string.IsNullOrEmpty(item.Details))
+        {
+            return null;
+        }
+
+        try
+        {
+            using var details = JsonDocument.Parse(item.Details);
+            return details.RootElement.ValueKind == JsonValueKind.Object
+                   && details.RootElement.TryGetProperty("device", out var device)
+                   && device.ValueKind == JsonValueKind.String
+                ? device.GetString()
+                : null;
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
     }
 
     public string? RootName(long? id) => id is { } root && _roots.TryGetValue(root, out var name) ? name : null;
