@@ -96,6 +96,12 @@ public sealed record AppItem
     /// <summary>Größe und Zeitpunkt der letzten Änderung, samt Anführungszeichen; nur bei Dateien.</summary>
     public string? ETag { get; init; }
 
+    /// <summary>
+    /// Kleine Hexziffern; nur in <see cref="AppError.Current"/>, wenn eine Datei in einem Zug kam und die vorhandene genauso groß ist: daran erkennt
+    /// die App ihre eigene, deren Antwort verloren ging.
+    /// </summary>
+    public string? Sha256 { get; init; }
+
     public DateTime? ModifiedAt { get; init; }
 
     /// <summary>Der Pfad des Ordners darüber, beginnend mit dem Namen des Speicherorts.</summary>

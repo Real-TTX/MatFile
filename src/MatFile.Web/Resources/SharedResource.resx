@@ -405,6 +405,9 @@
   <data name="Explorer.StateFailed"><value>failed</value></data>
   <data name="Explorer.StateCancelled"><value>cancelled</value></data>
   <data name="Explorer.ErrorConflict"><value>An entry with this name already exists.</value></data>
+  <data name="Explorer.ErrorLocked"><value>This file is locked right now.</value></data>
+  <data name="Explorer.ErrorSpaceFull"><value>There is no space left here.</value></data>
+  <data name="Explorer.ErrorRootUnavailable"><value>The storage location does not answer right now.</value></data>
   <data name="Explorer.ErrorAccessDenied"><value>You do not have permission for this action.</value></data>
   <data name="Explorer.ErrorInvalidName"><value>This name is not allowed.</value></data>
   <data name="Explorer.ErrorInvalidPath"><value>This path is not allowed.</value></data>
@@ -536,6 +539,7 @@
   <data name="Apps.TooLarge"><value>This file is larger than allowed.</value></data>
   <data name="Apps.PieceTooLarge"><value>This piece is larger than allowed.</value></data>
   <data name="Apps.RangeInvalid"><value>The file does not reach that far.</value></data>
+  <data name="Apps.Locked"><value>This file is locked right now.</value></data>
   <data name="Apps.SpaceFull"><value>There is no space left here.</value></data>
   <data name="Apps.Unavailable"><value>This storage location does not answer right now.</value></data>
   <data name="Apps.TooManyRequests"><value>Too many requests. Please try again in a minute.</value></data>

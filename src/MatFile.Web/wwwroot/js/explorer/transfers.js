@@ -102,7 +102,9 @@ export async function uploadFiles(files, folders, rootId, path) {
     const id = `upload-${++uploadNumber}`;
     const total = files.reduce((sum, { file }) => sum + file.size, 0);
     const many = files.length !== 1;
-    const target = folder => [path, folder].filter(Boolean).join('/');
+    // So nennt der Server einen neuen Ordner; mit den Namen eines Macs (zerlegte Umlaute) lägen die Dateien sonst daneben.
+    const clean = folder => folder.split('/').map(name => name.trim()).join('/').normalize('NFC');
+    const target = folder => [path, clean(folder)].filter(Boolean).join('/');
 
     let sent = 0;
     let cancelled = false;

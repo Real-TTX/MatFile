@@ -46,6 +46,7 @@ builder.Services.AddScoped<ExplorerStateService>();
 builder.Services.AddScoped<FileOperationService>();
 builder.Services.AddScoped<ActivityLogService>();
 builder.Services.AddSingleton<UploadLocks>();
+builder.Services.AddSingleton<FolderLists>();
 builder.Services.AddScoped<UploadService>();
 builder.Services.AddHostedService<UploadSweeper>();
 builder.Services.AddScoped<AppFiles>();

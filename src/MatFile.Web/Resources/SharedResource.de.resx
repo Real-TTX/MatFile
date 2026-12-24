@@ -405,6 +405,9 @@
   <data name="Explorer.StateFailed"><value>fehlgeschlagen</value></data>
   <data name="Explorer.StateCancelled"><value>abgebrochen</value></data>
   <data name="Explorer.ErrorConflict"><value>Ein Eintrag mit diesem Namen existiert bereits.</value></data>
+  <data name="Explorer.ErrorLocked"><value>Diese Datei ist gerade gesperrt.</value></data>
+  <data name="Explorer.ErrorSpaceFull"><value>Hier ist kein Platz mehr.</value></data>
+  <data name="Explorer.ErrorRootUnavailable"><value>Der Speicherort antwortet gerade nicht.</value></data>
   <data name="Explorer.ErrorAccessDenied"><value>Für diese Aktion fehlt die Berechtigung.</value></data>
   <data name="Explorer.ErrorInvalidName"><value>Dieser Name ist nicht erlaubt.</value></data>
   <data name="Explorer.ErrorInvalidPath"><value>Dieser Pfad ist nicht erlaubt.</value></data>
@@ -536,6 +539,7 @@
   <data name="Apps.TooLarge"><value>Diese Datei ist größer als erlaubt.</value></data>
   <data name="Apps.PieceTooLarge"><value>Dieses Stück ist größer als erlaubt.</value></data>
   <data name="Apps.RangeInvalid"><value>So weit reicht die Datei nicht.</value></data>
+  <data name="Apps.Locked"><value>Diese Datei ist gerade gesperrt.</value></data>
   <data name="Apps.SpaceFull"><value>Hier ist kein Platz mehr.</value></data>
   <data name="Apps.Unavailable"><value>Dieser Speicherort antwortet gerade nicht.</value></data>
   <data name="Apps.TooManyRequests"><value>Zu viele Anfragen. Bitte versuche es in einer Minute noch einmal.</value></data>

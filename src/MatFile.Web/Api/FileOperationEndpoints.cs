@@ -79,7 +79,7 @@ public static class FileOperationEndpoints
             }
             catch (StorageException exception)
             {
-                return Problem(exception);
+                return Problem(exception.Code);
             }
         });
 
@@ -105,7 +105,7 @@ public static class FileOperationEndpoints
             }
             catch (StorageException exception)
             {
-                return Problem(exception);
+                return Problem(exception.Code);
             }
         });
 
@@ -178,27 +178,22 @@ public static class FileOperationEndpoints
 
         // ---------------------------------------------------------------- Upload
 
-        group.MapPost("/upload/begin", async (UploadBeginRequest request, UploadService uploads, ClaimsPrincipal user) =>
+        var upload = group.MapGroup("/upload").AddEndpointFilter(AnswerFailureAsync);
+
+        upload.MapPost("/begin", async (UploadBeginRequest request, UploadService uploads, ClaimsPrincipal user) =>
         {
             if (user.GetUserId() is not { } userId)
             {
                 return Results.Unauthorized();
             }
 
-            try
-            {
-                var session = await uploads.BeginAsync(
-                    userId, request.RootId, request.Path, request.Name, request.Size, request.Overwrite);
+            var session = await uploads.BeginAsync(
+                userId, request.RootId, request.Path, request.Name, request.Size, request.Overwrite);
 
-                return Results.Ok(new { uploadId = session.Id, received = 0L });
-            }
-            catch (StorageException exception)
-            {
-                return Problem(exception);
-            }
+            return Results.Ok(new { uploadId = session.Id, received = 0L });
         });
 
-        group.MapPost("/upload/chunk", async (
+        upload.MapPost("/chunk", async (
             Guid uploadId,
             long offset,
             HttpContext http,
@@ -211,50 +206,29 @@ public static class FileOperationEndpoints
                 return Results.Unauthorized();
             }
 
-            try
-            {
-                var received = await uploads.AppendAsync(uploadId, userId, offset, http.Request.Body, cancellationToken);
-                return Results.Ok(new { received });
-            }
-            catch (StorageException exception)
-            {
-                return Problem(exception);
-            }
+            var received = await uploads.AppendAsync(uploadId, userId, offset, http.Request.Body, cancellationToken);
+            return Results.Ok(new { received });
         });
 
-        group.MapPost("/upload/finish", async (Guid uploadId, UploadService uploads, ClaimsPrincipal user, CancellationToken cancellationToken) =>
+        upload.MapPost("/finish", async (Guid uploadId, UploadService uploads, ClaimsPrincipal user, CancellationToken cancellationToken) =>
         {
             if (user.GetUserId() is not { } userId)
             {
                 return Results.Unauthorized();
             }
 
-            try
-            {
-                return Results.Ok(await uploads.FinishAsync(uploadId, userId, cancellationToken));
-            }
-            catch (StorageException exception)
-            {
-                return Problem(exception);
-            }
+            return Results.Ok(await uploads.FinishAsync(uploadId, userId, cancellationToken));
         });
 
-        group.MapPost("/upload/abort", async (Guid uploadId, UploadService uploads, ClaimsPrincipal user) =>
+        upload.MapPost("/abort", async (Guid uploadId, UploadService uploads, ClaimsPrincipal user) =>
         {
             if (user.GetUserId() is not { } userId)
             {
                 return Results.Unauthorized();
             }
 
-            try
-            {
-                await uploads.AbortAsync(uploadId, userId);
-                return Results.NoContent();
-            }
-            catch (StorageException exception)
-            {
-                return Problem(exception);
-            }
+            await uploads.AbortAsync(uploadId, userId);
+            return Results.NoContent();
         });
 
         // ---------------------------------------------------------------- Jobs abfragen
@@ -379,7 +353,7 @@ public static class FileOperationEndpoints
         }
         catch (StorageException exception)
         {
-            return Problem(exception);
+            return Problem(exception.Code);
         }
     }
 
@@ -396,13 +370,44 @@ public static class FileOperationEndpoints
         }
         catch (StorageException exception)
         {
-            return Problem(exception);
+            return Problem(exception.Code);
         }
     }
 
-    private static IResult Problem(StorageException exception)
+    /// <summary>
+    /// Mitten in einer Übertragung kommt an, was die Bibliothek der Gegenstelle wirft; auch darauf gehört eine Antwort, die die Seite erklären
+    /// kann. Ein Fehler von MatFile selbst bleibt einer.
+    /// </summary>
+    private static async ValueTask<object?> AnswerFailureAsync(EndpointFilterInvocationContext context, EndpointFilterDelegate next)
     {
-        var status = exception.Code switch
+        var http = context.HttpContext;
+
+        try
+        {
+            return await next(context);
+        }
+        catch (StorageException exception)
+        {
+            return Problem(exception.Code);
+        }
+        catch (Exception exception) when (exception is not BadHttpRequestException && !http.RequestAborted.IsCancellationRequested)
+        {
+            // Die Anfrage selbst wurde nicht abgebrochen, also war es die Zeitgrenze zur Gegenstelle.
+            if ((exception is OperationCanceledException ? "root_unavailable" : StorageFailure.CodeOf(exception)) is not { } code)
+            {
+                throw;
+            }
+
+            http.RequestServices.GetRequiredService<ILoggerFactory>().CreateLogger(typeof(FileOperationEndpoints))
+                .LogWarning(exception, "Speicherort bei {Path} nicht verfügbar", http.Request.Path);
+            return Problem(code);
+        }
+    }
+
+    /// <summary>Der Status zu einem Fehlercode; den Satz dazu hat die Seite selbst (errorText in api.js).</summary>
+    public static IResult Problem(string code)
+    {
+        var status = code switch
         {
             "not_found" or "root_not_found" or "upload_not_found" => StatusCodes.Status404NotFound,
             "access_denied" or "read_only" => StatusCodes.Status403Forbidden,
@@ -410,10 +415,12 @@ public static class FileOperationEndpoints
             "permissions_unsupported" => StatusCodes.Status501NotImplemented,
             "upload_too_large" => StatusCodes.Status413PayloadTooLarge,
             "share_level" => StatusCodes.Status400BadRequest,
-            "root_unavailable" => StatusCodes.Status503ServiceUnavailable,
+            "locked" => StatusCodes.Status423Locked,
+            "root_unavailable" or "connection_failed" or "remote_error" => StatusCodes.Status503ServiceUnavailable,
+            "space_full" => StatusCodes.Status507InsufficientStorage,
             _ => StatusCodes.Status400BadRequest
         };
 
-        return Results.Json(new { error = exception.Code }, statusCode: status);
+        return Results.Json(new { error = code }, statusCode: status);
     }
 }

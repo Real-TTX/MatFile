@@ -17,17 +17,20 @@ public sealed class FileOperationService
     private readonly MatFileDbContext _db;
     private readonly StorageRootService _roots;
     private readonly JobService _jobs;
+    private readonly FolderLists _lists;
     private readonly ILogger<FileOperationService> _logger;
 
     public FileOperationService(
         MatFileDbContext db,
         StorageRootService roots,
         JobService jobs,
+        FolderLists lists,
         ILogger<FileOperationService> logger)
     {
         _db = db;
         _roots = roots;
         _jobs = jobs;
+        _lists = lists;
         _logger = logger;
     }
 
@@ -55,13 +58,14 @@ public sealed class FileOperationService
     public async Task<StorageEntry> CreateFolderAsync(long userId, long rootId, string? parentPath, string name, string? device = null)
     {
         var access = await RequireAsync(userId, rootId, p => p.CanWrite);
+        name = FileNames.Clean(name);
 
         if (!PathGuard.IsValidName(name))
         {
             throw StorageException.InvalidName(name);
         }
 
-        var entry = await access.Provider.CreateDirectoryAsync(PathGuard.Combine(parentPath, name.Trim()));
+        var entry = await access.Provider.CreateDirectoryAsync(PathGuard.Combine(parentPath, name));
         await LogAsync(userId, "CreateFolder", rootId, entry.Path, OfDevice(device));
         return entry;
     }
@@ -70,13 +74,14 @@ public sealed class FileOperationService
     public async Task<StorageEntry> CreateFileAsync(long userId, long rootId, string? parentPath, string name)
     {
         var access = await RequireAsync(userId, rootId, p => p.CanWrite);
+        name = FileNames.Clean(name);
 
         if (!PathGuard.IsValidName(name))
         {
             throw StorageException.InvalidName(name);
         }
 
-        var path = PathGuard.Combine(parentPath, name.Trim());
+        var path = PathGuard.Combine(parentPath, name);
 
         if (await access.Provider.GetAsync(path) is not null)
         {
@@ -90,7 +95,7 @@ public sealed class FileOperationService
         }
 
         var entry = await access.Provider.GetAsync(path)
-                    ?? new StorageEntry(name.Trim(), path, false, 0, DateTime.UtcNow, false, false);
+                    ?? new StorageEntry(name, path, false, 0, DateTime.UtcNow, false, false);
 
         await LogAsync(userId, "CreateFile", rootId, entry.Path);
         return entry;
@@ -136,8 +141,21 @@ public sealed class FileOperationService
     public async Task<StorageEntry> RenameAsync(long userId, long rootId, string path, string newName, string? device = null)
     {
         var access = await RequireAsync(userId, rootId, p => p.CanWrite);
+        path = PathGuard.Normalize(path);
+        newName = FileNames.Clean(newName);
 
-        var entry = await RenameEntryAsync(access.Provider, PathGuard.Normalize(path), newName.Trim());
+        if (!PathGuard.IsValidName(newName))
+        {
+            throw StorageException.InvalidName(newName);
+        }
+
+        // Derselbe Name, nur vielleicht anders zusammengesetzt: für die Person ist nichts zu tun.
+        if (FileNames.Composed(NameOf(path)) == newName)
+        {
+            return await access.Provider.GetAsync(path) ?? throw StorageException.NotFound(path);
+        }
+
+        var entry = await RenameEntryAsync(access.Provider, path, newName);
         await LogAsync(userId, "Rename", rootId, entry.Path, OfDevice(device));
         return entry;
     }
@@ -155,10 +173,9 @@ public sealed class FileOperationService
         catch (StorageException exception) when (exception.Code == "conflict")
         {
             var parent = PathGuard.GetParent(path);
-            var oldName = path[(path.LastIndexOf('/') + 1)..];
+            var oldName = NameOf(path);
 
-            if (oldName == newName
-                || !string.Equals(oldName, newName, StringComparison.OrdinalIgnoreCase)
+            if (!string.Equals(FileNames.Composed(oldName), newName, StringComparison.OrdinalIgnoreCase)
                 || (await provider.ListAsync(parent)).Entries.Any(entry => entry.Name == newName))
             {
                 throw;
@@ -210,6 +227,7 @@ public sealed class FileOperationService
         long userId, long rootId, string[] paths, string targetPath, string targetName)
     {
         await RequireAsync(userId, rootId, p => p.CanRead && p.CanWrite);
+        targetName = FileNames.Clean(targetName);
 
         if (!PathGuard.IsValidName(targetName))
         {
@@ -279,23 +297,36 @@ public sealed class FileOperationService
         var payload = JsonSerializer.Deserialize<JobPayload>(job.PayloadJson ?? "{}")
                       ?? throw new StorageException("invalid_job", "Job payload is missing.");
 
-        switch (job.JobType)
+        try
         {
-            case JobType.Delete:
-                await RunDeleteAsync(job.UserId, payload, report, cancellationToken);
-                break;
-            case JobType.Copy:
-            case JobType.Move:
-                await RunTransferAsync(job, payload, job.JobType == JobType.Move, report, cancellationToken);
-                break;
-            case JobType.Zip:
-                job.ResultPath = await RunCompressAsync(job.UserId, payload, report, cancellationToken);
-                break;
-            case JobType.Unzip:
-                job.ResultPath = await RunExtractAsync(job.UserId, payload, report, cancellationToken);
-                break;
-            default:
-                throw new StorageException("unsupported_job", $"Job type {job.JobType} is not supported.");
+            switch (job.JobType)
+            {
+                case JobType.Delete:
+                    await RunDeleteAsync(job.UserId, payload, report, cancellationToken);
+                    break;
+                case JobType.Copy:
+                case JobType.Move:
+                    await RunTransferAsync(job, payload, job.JobType == JobType.Move, report, cancellationToken);
+                    break;
+                case JobType.Zip:
+                    job.ResultPath = await RunCompressAsync(job.UserId, payload, report, cancellationToken);
+                    break;
+                case JobType.Unzip:
+                    job.ResultPath = await RunExtractAsync(job.UserId, payload, report, cancellationToken);
+                    break;
+                default:
+                    throw new StorageException("unsupported_job", $"Job type {job.JobType} is not supported.");
+            }
+        }
+        finally
+        {
+            // Auch was auf halbem Weg endet, hat schon etwas geändert.
+            foreach (var path in payload.Paths)
+            {
+                _lists.Drop(payload.SourceRootId, path);
+            }
+
+            _lists.Drop(payload.TargetRootId, payload.TargetPath);
         }
     }
 
@@ -449,7 +480,7 @@ public sealed class FileOperationService
         var archiveEntry = await access.Provider.GetAsync(archivePath, ct) ?? throw StorageException.NotFound(archivePath);
 
         // Aus "Projekt .zip" soll kein Ordner werden, dessen Name mit einem Leerzeichen endet - damit kommt nicht jeder Server zurecht.
-        var folderName = Path.GetFileNameWithoutExtension(archiveEntry.Name).Trim();
+        var folderName = FileNames.Clean(Path.GetFileNameWithoutExtension(archiveEntry.Name));
         var targetRoot = await UniquePathAsync(access.Provider, PathGuard.Combine(payload.TargetPath, folderName), ct);
 
         await access.Provider.CreateDirectoryAsync(targetRoot, ct);
@@ -465,7 +496,7 @@ public sealed class FileOperationService
             ct.ThrowIfCancellationRequested();
 
             // Schutz gegen Zip-Slip: Einträge dürfen das Zielverzeichnis nicht verlassen.
-            var relative = PathGuard.Normalize(entry.FullName);
+            var relative = PathGuard.Normalize(FileNames.Composed(entry.FullName));
             if (relative.Length == 0 || relative.Split('/').Any(segment => segment == "..") || Path.IsPathRooted(relative))
             {
                 _logger.LogWarning("Eintrag im Archiv übersprungen: {Entry}", entry.FullName);
@@ -565,7 +596,7 @@ public sealed class FileOperationService
         }
 
         var parent = PathGuard.GetParent(path) ?? string.Empty;
-        var name = path[(path.LastIndexOf('/') + 1)..];
+        var name = NameOf(path);
         // ".profil" hat keine Endung, es fängt nur mit einem Punkt an.
         var extension = name.LastIndexOf('.') > 0 ? Path.GetExtension(name) : string.Empty;
         var stem = extension.Length > 0 ? name[..^extension.Length] : name;
@@ -581,6 +612,8 @@ public sealed class FileOperationService
 
         throw StorageException.Conflict(path);
     }
+
+    private static string NameOf(string path) => path[(path.LastIndexOf('/') + 1)..];
 
     private static bool IsInsideItself(long sourceRootId, string sourcePath, long targetRootId, string targetPath)
     {
@@ -606,6 +639,9 @@ public sealed class FileOperationService
 
     private async Task LogAsync(long userId, string action, long rootId, string path, object? details)
     {
+        // Was ins Protokoll kommt, hat etwas geändert.
+        _lists.Drop(rootId, path);
+
         _db.ActivityLog.Add(new ActivityLog
         {
             UserId = userId,

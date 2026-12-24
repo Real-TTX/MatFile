@@ -76,7 +76,7 @@ public sealed class SearchService
             UserId = userId,
             RootId = rootId,
             BasePath = PathGuard.Normalize(basePath),
-            Query = query.Trim(),
+            Query = FileNames.Clean(query),
             SearchContent = searchContent,
             IncludeHidden = includeHidden
         };
@@ -115,6 +115,27 @@ public sealed class SearchService
     /// <summary>So lange wartet eine App höchstens auf ihre Treffer.</summary>
     private static readonly TimeSpan AtOnceLimit = TimeSpan.FromSeconds(8);
 
+    /// <summary>Abgebrochene Suchen, die noch an einer Gegenstelle hängen, zählen hier mit: irgendwann ist auch dafür Schluss.</summary>
+    private const int UnfinishedPerUser = 20;
+
+    /// <summary>Die Suchen der Apps, die älteste zuerst; jede steht hier, bis sie wirklich aufgehört hat.</summary>
+    private readonly List<AppSearch> _appSearches = [];
+
+    private sealed record AppSearch(long UserId, IReadOnlyList<SearchRun> Runs)
+    {
+        public TaskCompletionSource Stopped { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public void Stop()
+        {
+            foreach (var run in Runs)
+            {
+                run.CancelQuietly();
+            }
+
+            Stopped.TrySetResult();
+        }
+    }
+
     /// <summary>Wo gesucht wird: ein Speicherort, ab einem Ordner darin.</summary>
     public record SearchPlace(long RootId, IStorageProvider Provider, string BasePath);
 
@@ -122,27 +143,29 @@ public sealed class SearchService
 
     /// <summary>
     /// Suche nach Namen mit einer einzigen Antwort, über mehrere Speicherorte zugleich. <c>IsPartial</c>: die Zeit oder die Zahl der Treffer
-    /// war erschöpft, oder ein Speicherort hat nicht geantwortet - es kann mehr geben.
+    /// war erschöpft, ein Speicherort hat nicht geantwortet, oder die Person hat inzwischen mehrmals neu gesucht - es kann mehr geben.
     /// </summary>
     public async Task<(IReadOnlyList<PlacedHit> Hits, bool IsPartial)> FindAsync(
         long userId, IReadOnlyList<SearchPlace> places, string query, CancellationToken cancellationToken)
     {
-        var searches = places.Select(place =>
+        var search = new AppSearch(userId, places.Select(place => new SearchRun
         {
-            var run = new SearchRun
-            {
-                Id = string.Empty,
-                UserId = userId,
-                RootId = place.RootId,
-                BasePath = place.BasePath,
-                Query = query.Trim()
-            };
+            Id = string.Empty,
+            UserId = userId,
+            RootId = place.RootId,
+            BasePath = place.BasePath,
+            Query = FileNames.Clean(query)
+        }).ToList());
 
-            return (Run: run, Task: Task.Run(() => WalkQuietlyAsync(run, place.Provider), CancellationToken.None));
-        }).ToList();
+        StopOlder(search);
+
+        var searches = search.Runs.Zip(places, (run, place) =>
+            (Run: run, Task: Task.Run(() => WalkQuietlyAsync(run, place.Provider), CancellationToken.None))).ToList();
+        var all = Task.WhenAll(searches.Select(s => s.Task));
+        _ = all.ContinueWith(_ => Forget(search), TaskScheduler.Default);
 
         // Manche Gegenstellen lassen sich beim Verbinden nicht abbrechen. Auf die wartet hier niemand: sie hören von selbst auf.
-        await Task.WhenAny(Task.WhenAll(searches.Select(s => s.Task)), Task.Delay(AtOnceLimit, cancellationToken));
+        await Task.WhenAny(all, search.Stopped.Task, Task.Delay(AtOnceLimit, cancellationToken));
 
         var hits = new List<PlacedHit>();
         var isPartial = false;
@@ -162,6 +185,40 @@ public sealed class SearchService
         return hits.Count > MaxHits ? (hits.GetRange(0, MaxHits), true) : (hits, isPartial);
     }
 
+    /// <summary>
+    /// Am Telefon beginnt mit jedem Buchstaben eine neue Suche, und nur die letzte zählt noch: die ältesten machen ihr Platz, statt dass die
+    /// neue abgewiesen wird.
+    /// </summary>
+    private void StopOlder(AppSearch search)
+    {
+        List<AppSearch> own;
+
+        lock (_appSearches)
+        {
+            own = _appSearches.Where(other => other.UserId == search.UserId).ToList();
+
+            if (own.Count >= UnfinishedPerUser)
+            {
+                throw new StorageException("too_many_searches", "Too many searches at the same time.");
+            }
+
+            _appSearches.Add(search);
+        }
+
+        foreach (var older in own.SkipLast(RunsPerUser - 1))
+        {
+            older.Stop();
+        }
+    }
+
+    private void Forget(AppSearch search)
+    {
+        lock (_appSearches)
+        {
+            _appSearches.Remove(search);
+        }
+    }
+
     private async Task WalkQuietlyAsync(SearchRun run, IStorageProvider provider)
     {
         try
@@ -170,7 +227,8 @@ public sealed class SearchService
         }
         catch (OperationCanceledException)
         {
-            // Die Zeit ist um.
+            // Die Zeit ist um, oder eine neuere Suche braucht den Platz.
+            run.MarkTruncated();
         }
         catch (Exception exception)
         {
@@ -251,7 +309,7 @@ public sealed class SearchService
                     continue;
                 }
 
-                var nameMatches = entry.Name.Contains(run.Query, StringComparison.OrdinalIgnoreCase);
+                var nameMatches = FileNames.Composed(entry.Name).Contains(run.Query, StringComparison.OrdinalIgnoreCase);
 
                 if (entry.IsDirectory)
                 {
@@ -260,8 +318,8 @@ public sealed class SearchService
                         run.Add(ToHit(entry, null));
                     }
 
-                    // Symlinks werden nicht verfolgt, sonst dreht die Suche im Kreis.
-                    if (depth < MaxDepth && !entry.IsSymlink)
+                    // Symlinks werden nicht verfolgt, sonst dreht die Suche im Kreis. Und ein Name wie "a\b" führte in einen anderen Ordner.
+                    if (depth < MaxDepth && !entry.IsSymlink && entry.Path.EndsWith(entry.Name, StringComparison.Ordinal))
                     {
                         queue.Enqueue((entry.Path, depth + 1));
                     }
