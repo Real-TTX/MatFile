@@ -110,7 +110,8 @@ public static class AdminEndpoints
             return ToResult(result);
         });
 
-        group.MapPost("/{id:long}/unlock", async (long id, UserService users) => ToResult(await users.UnlockAsync(id)));
+        group.MapPost("/{id:long}/unlock", async (long id, UserService users, ClaimsPrincipal principal) =>
+            ToResult(await users.UnlockAsync(id, principal.GetUserId() ?? 0)));
     }
 
     private static async Task<IResult> SaveUserAsync(

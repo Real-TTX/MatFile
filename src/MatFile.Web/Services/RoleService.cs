@@ -93,6 +93,14 @@ public sealed class RoleService
                 return new SaveResult(true, null, existing.Id);
             }
 
+            // Ohne einen aktiven Benutzer, der Rollen verwaltet, ließe sich dieses Recht nie wieder vergeben (UserService.GetLimitAsync).
+            if (existing.Permissions.HasFlag(Permission.ManageRoles) && !permissions.HasFlag(Permission.ManageRoles)
+                && !await _db.UserRole.AnyAsync(ur => ur.RoleId != roleId && ur.User!.IsActive
+                    && (ur.Role!.Permissions & Permission.ManageRoles) == Permission.ManageRoles))
+            {
+                return new SaveResult(false, _text["User.Error.LastAdministrator"]);
+            }
+
             role = existing;
         }
         else

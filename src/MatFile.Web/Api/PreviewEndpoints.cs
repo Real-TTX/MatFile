@@ -11,7 +11,7 @@ namespace MatFile.Web.Api;
 /// <summary>Vorschau: Streaming für Medien, Text als JSON und das Protokoll zu einem Eintrag.</summary>
 public static class PreviewEndpoints
 {
-    public record TextResponse(string Content, bool Truncated, long Size, DateTime Modified, bool Editable);
+    public record TextResponse(string Content, bool Truncated, long Size, DateTime Modified, bool Editable, string Encoding);
 
     public record SaveTextRequest(long RootId, string Path, string? Content, DateTime? IfModified);
 
@@ -115,15 +115,17 @@ public static class PreviewEndpoints
                 var buffer = new byte[PreviewPolicy.MaxTextBytes];
                 var read = await stream.ReadAtLeastAsync(buffer, buffer.Length, throwOnEndOfStream: false, cancellationToken);
                 var truncated = entry.Size > read;
+                var (text, isUtf8) = PreviewPolicy.DecodeText(buffer.AsSpan(0, read), truncated);
 
                 // Gekürzt gelesen heißt: nicht bearbeitbar. Sonst würde das Speichern
-                // den nicht geladenen Rest der Datei abschneiden.
+                // den nicht geladenen Rest der Datei abschneiden. Ebenso alles, was kein UTF-8 ist.
                 return Results.Ok(new TextResponse(
-                    Encoding.UTF8.GetString(buffer, 0, read).TrimStart('﻿'),
+                    text,
                     truncated,
                     entry.Size,
                     entry.ModifiedDate,
-                    !truncated && access.Permissions.CanWrite));
+                    !truncated && isUtf8 && access.Permissions.CanWrite,
+                    isUtf8 ? "utf-8" : "other"));
             }
             catch (StorageException exception)
             {
@@ -181,8 +183,25 @@ public static class PreviewEndpoints
                     return Results.Json(new { error = "modified_elsewhere" }, statusCode: StatusCodes.Status409Conflict);
                 }
 
+                using var existing = new MemoryStream();
+                await using (var source = await access.Provider.OpenReadAsync(request.Path, cancellationToken))
+                {
+                    await source.CopyToAsync(existing, cancellationToken);
+                }
+
+                var before = existing.ToArray();
+                if (!PreviewPolicy.DecodeText(before, truncated: false).IsUtf8)
+                {
+                    return Results.Json(new { error = "not_editable" }, statusCode: StatusCodes.Status415UnsupportedMediaType);
+                }
+
+                // Ein BOM, das die Datei schon hat, bleibt: Excel etwa liest eine CSV-Datei ohne ihn mit falschen Umlauten.
                 var bytes = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false)
                     .GetBytes(request.Content ?? string.Empty);
+                if (before.AsSpan().StartsWith(Encoding.UTF8.Preamble) && !bytes.AsSpan().StartsWith(Encoding.UTF8.Preamble))
+                {
+                    bytes = [.. Encoding.UTF8.Preamble, .. bytes];
+                }
 
                 await using (var target = await access.Provider.OpenWriteAsync(request.Path, overwrite: true, cancellationToken))
                 {

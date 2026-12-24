@@ -47,7 +47,7 @@ public sealed class EditModel(StorageRootService roots, IStringLocalizer<SharedR
 
     [BindProperty] public bool IsEnabled { get; set; } = true;
 
-    [BindProperty] public int SortOrder { get; set; }
+    [BindProperty] public int? SortOrder { get; set; } = 0;
 
     /// <summary>Die angehakten Rechte als „RollenId:Recht“, zum Beispiel „3:CanRead“.</summary>
     [BindProperty] public List<string> Access { get; set; } = [];
@@ -81,7 +81,7 @@ public sealed class EditModel(StorageRootService roots, IStringLocalizer<SharedR
 
         if (!ModelState.IsValid)
         {
-            return Page();
+            return PageWithErrors(Password);
         }
 
         var access = Roles.Select(role => new StorageRootService.RoleAccess(role.Id, role.Name, new RootPermissions(
@@ -100,12 +100,12 @@ public sealed class EditModel(StorageRootService roots, IStringLocalizer<SharedR
 
         var icon = Id is { } id ? (await roots.GetAsync(id))?.DisplayIcon : null;
         var result = await roots.SaveAsync(
-            Id, Name!, Type, Path ?? string.Empty, icon, SortOrder, IsEnabled, access, connection, Password, ClearPassword);
+            Id, Name!, Type, Path ?? string.Empty, icon, SortOrder ?? 0, IsEnabled, access, connection, Password, ClearPassword);
 
         if (!result.Success)
         {
-            AddError(null, result.Error);
-            return Page();
+            AddError(result.Field, result.Error);
+            return PageWithErrors(Password);
         }
 
         Flash(T("Explorer.LocationSaved"));

@@ -99,10 +99,6 @@ export const api = {
 
     extract: (rootId, path, targetPath) => send('/api/fs/extract', 'POST', { rootId, path, targetPath }),
 
-    zipUrl: (rootId, paths) =>
-        `/api/fs/zip?rootId=${encodeURIComponent(rootId)}&`
-        + paths.map(p => `path=${encodeURIComponent(p)}`).join('&'),
-
     // --- Upload ---
     uploadBegin: (rootId, path, name, size, overwrite) =>
         send('/api/fs/upload/begin', 'POST', { rootId, path, name, size, overwrite }),

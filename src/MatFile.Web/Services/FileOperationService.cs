@@ -182,16 +182,17 @@ public sealed class FileOperationService
 
     // ---------------------------------------------------------------- Jobs abfragen
 
-    /// <summary>Jobs des Benutzers, neueste zuerst.</summary>
+    /// <summary>
+    /// Jobs des Benutzers, neueste zuerst - und alle, die noch warten oder laufen, auch wenn viele neuere dazugekommen sind:
+    /// sonst erführe die Oberfläche nie, dass ein langer Job fertig ist.
+    /// </summary>
     public async Task<List<JobView>> RecentJobsAsync(long userId, int take = 20)
     {
-        var jobs = await _db.JobTask.AsNoTracking()
-            .Where(j => j.UserId == userId)
-            .OrderByDescending(j => j.Id)
-            .Take(take)
-            .ToListAsync();
+        var own = _db.JobTask.AsNoTracking().Where(j => j.UserId == userId);
+        var newest = await own.OrderByDescending(j => j.Id).Take(take).ToListAsync();
+        var active = await own.Where(j => j.Status == JobStatus.Pending || j.Status == JobStatus.Running).ToListAsync();
 
-        return jobs.Select(JobService.ToView).ToList();
+        return newest.Concat(active).DistinctBy(j => j.Id).OrderByDescending(j => j.Id).Select(JobService.ToView).ToList();
     }
 
     /// <summary>

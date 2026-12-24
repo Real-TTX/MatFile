@@ -19,7 +19,8 @@
 .mf-bookmark:hover .mf-bookmark__remove, .mf-bookmark__remove:focus-visible { opacity: 1; }
 .mf-bookmark__remove:hover { background: var(--mat-surface-3); color: var(--mat-text); }
 @media (hover: none) { .mf-bookmark__remove { width: 44px; height: 44px; right: 0; opacity: 1; } .mf-bookmark .mat-nav__item { padding-right: 44px; } }
-:root[data-nav="rail"] .mf-bookmark__remove { display: none; }
+/* Schmal ist das Menü erst ab 901 px; darunter liegt es als Schublade mit allen Wörtern über der Seite. */
+@media (min-width: 901px) { :root[data-nav="rail"] .mf-bookmark__remove { display: none; } }
 
 /* ---------------------------------------------------------------- Pfadzeile */
 .mf-path { display: flex; flex: none; align-items: center; gap: var(--mat-space-2); min-height: var(--mat-control-h); }

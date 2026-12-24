@@ -247,18 +247,25 @@ function foldersOf(paths) {
     return [...folders].sort((a, b) => a.split('/').length - b.split('/').length);
 }
 
-/** Dateien und Ordner aus einem Ablegen (Drag & Drop). Muss sofort im Ereignis aufgerufen werden. */
+/**
+ * Dateien und Ordner aus einem Ablegen (Drag & Drop). Muss sofort im Ereignis aufgerufen werden.
+ * `failed` zählt, was der Browser nicht lesen konnte.
+ */
 export async function fromDrop(dataTransfer) {
     const entries = [...dataTransfer.items].map(item => item.webkitGetAsEntry?.()).filter(Boolean);
 
     if (entries.length === 0) {
-        return { files: [...dataTransfer.files].map(file => ({ file, folder: '' })), folders: [] };
+        return { files: [...dataTransfer.files].map(file => ({ file, folder: '' })), folders: [], failed: 0 };
     }
 
     const files = [];
     const folders = [];
+    let failed = 0;
 
-    const walk = async (entry, folder) => {
+    // Fehlt ein Recht oder ist ein Pfad zu lang, kommt der Rest trotzdem an.
+    const walk = (entry, folder) => read(entry, folder).catch(() => { failed++; });
+
+    const read = async (entry, folder) => {
         if (entry.isFile) {
             files.push({ file: await new Promise((resolve, reject) => entry.file(resolve, reject)), folder });
             return;
@@ -286,19 +293,20 @@ export async function fromDrop(dataTransfer) {
         await walk(entry, '');
     }
 
-    return { files, folders };
+    return { files, folders, failed };
 }
 
 // ---------------------------------------------------------------- Jobs
 
 let pollTimer = null;
 
-/** Nimmt einen frisch angelegten Job in die Anzeige auf und startet die Abfrage. */
-export function trackJob(job) {
+/** Nimmt einen frisch angelegten Job in die Anzeige auf und startet die Abfrage; `done` läuft, wenn er zu Ende ist. */
+export function trackJob(job, done) {
     set(`job-${job.token}`, {
         label: t('Job' + job.jobType),
         percent: job.progress || 0,
-        cancel: () => api.cancelJob(job.token).catch(() => { })
+        cancel: () => api.cancelJob(job.token).catch(() => { }),
+        done
     });
 
     pollTimer ??= setInterval(poll, 1000);
@@ -313,7 +321,6 @@ async function poll() {
         return;
     }
 
-    let active = false;
     let finished = false;
 
     jobs.forEach(job => {
@@ -327,7 +334,6 @@ async function poll() {
         const status = job.status.toLowerCase();
 
         if (status === 'pending' || status === 'running') {
-            active = true;
             set(id, { percent: job.progress, state: status });
             return;
         }
@@ -335,13 +341,15 @@ async function poll() {
         set(id, { percent: 100, state: status });
         removeLater(id, status === 'completed' ? 1500 : 6000);
         finished = true;
+        item.done?.();
 
         if (status === 'failed') {
             flash(t('JobFailed', errorText(job.error, job.error || '')), true);
         }
     });
 
-    if (!active) {
+    // Nicht die Antwort entscheidet: ein Job, der eben erst dazukam, fehlt darin.
+    if (![...items].some(([id, item]) => id.startsWith('job-') && isActive(item))) {
         clearInterval(pollTimer);
         pollTimer = null;
     }

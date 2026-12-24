@@ -88,19 +88,30 @@ public sealed class StorageRootService
         }
 
         var stored = await _db.StorageRoot.AsNoTracking().FirstOrDefaultAsync(r => r.Id == rootId);
-        if (stored is null || stored.StorageType != storageType)
+        return stored is not null && IsSameTarget(stored, storageType, connection) ? _protector.Unprotect(stored.SecretEncrypted) : null;
+    }
+
+    /// <summary>Meldet sich diese Verbindung noch dort und als der an, für den das Kennwort hinterlegt wurde?</summary>
+    private static bool IsSameTarget(StorageRoot stored, StorageType storageType, ConnectionSettings connection)
+    {
+        if (stored.StorageType != storageType)
         {
-            return null;
+            return false;
         }
 
         var saved = ConnectionSettings.Parse(stored.SettingsJson);
-        var sameTarget = string.Equals(saved.Host, connection.Host, StringComparison.OrdinalIgnoreCase)
-                         && string.Equals(saved.Url ?? string.Empty, connection.Url ?? string.Empty, StringComparison.OrdinalIgnoreCase)
-                         && saved.EffectivePort(storageType) == connection.EffectivePort(storageType)
-                         && string.Equals(saved.Username ?? string.Empty, connection.Username ?? string.Empty, StringComparison.Ordinal);
-
-        return sameTarget ? _protector.Unprotect(stored.SecretEncrypted) : null;
+        return string.Equals(TargetOf(saved, storageType), TargetOf(connection, storageType), StringComparison.OrdinalIgnoreCase)
+               && string.Equals(saved.Username ?? string.Empty, connection.Username ?? string.Empty, StringComparison.Ordinal);
     }
+
+    /// <summary>
+    /// Die Gegenstelle, an die das Kennwort geht. Nur die Felder, die diese Art benutzt: die Seite schickt die ausgeblendeten nicht mit,
+    /// und ein Rest darin (ein Server bei WebDAV) wäre sonst ein anderes Ziel.
+    /// </summary>
+    private static string TargetOf(ConnectionSettings connection, StorageType storageType)
+        => storageType == StorageType.WebDav && !string.IsNullOrWhiteSpace(connection.Url)
+            ? connection.Url.TrimEnd('/')
+            : $"{connection.Host}:{connection.EffectivePort(storageType)}";
 
     /// <summary>
     /// Ordner einer noch nicht gespeicherten Verbindung auflisten - für die Auswahl
@@ -328,6 +339,16 @@ public sealed class StorageRootService
                 return new SaveResult(false, _text["Common.NotFound"]);
             }
 
+            // Ein hinterlegtes Kennwort geht nie an einen anderen Server: ein neues Ziel braucht es noch einmal.
+            if (StorageProviderFactory.NeedsConnection(storageType)
+                && !string.IsNullOrEmpty(existing.SecretEncrypted)
+                && string.IsNullOrEmpty(password)
+                && !clearPassword
+                && !IsSameTarget(existing, storageType, connection))
+            {
+                return new SaveResult(false, _text["Root.Error.PasswordForTarget"], Field: "Password");
+            }
+
             root = existing;
         }
         else
@@ -348,14 +369,14 @@ public sealed class StorageRootService
         {
             root.SettingsJson = connection.ToJson();
 
-            // Ein leeres Kennwortfeld lässt das gespeicherte Kennwort unangetastet.
-            if (clearPassword)
-            {
-                root.SecretEncrypted = null;
-            }
-            else if (!string.IsNullOrEmpty(password))
+            // Ein leeres Kennwortfeld lässt das gespeicherte Kennwort unangetastet, ein neues geht vor „Entfernen“.
+            if (!string.IsNullOrEmpty(password))
             {
                 root.SecretEncrypted = _protector.Protect(password);
+            }
+            else if (clearPassword)
+            {
+                root.SecretEncrypted = null;
             }
         }
         else

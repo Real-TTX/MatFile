@@ -9,35 +9,43 @@
 <form class="mat-form" method="post" novalidate>
     <partial name="_MatFormSummary" model="ViewData.ModelState" />
 
-    @if (Model.IsLocked)
+    @if (Model.ReadOnly)
+    {
+        <div class="mat-alert mat-alert--info" role="status">
+            @UiHtml.Icon("info")
+            <div class="mat-alert__body">@L["User.Error.MoreRights"]</div>
+        </div>
+    }
+    else if (Model.IsLocked)
     {
         <div class="mat-alert mat-alert--warning" role="status">
             @UiHtml.Icon("lock")
             <div class="mat-alert__body">@L["User.LockedNow"]</div>
-            <button type="submit" class="mat-btn mat-btn--secondary mat-btn--sm" asp-page-handler="Unlock" asp-route-id="@Model.Id" formnovalidate>@L["User.Unlock"]</button>
+            @* Gehört zu seinem eigenen Formular (unten): als erster Knopf in diesem hier bekäme er die Eingabetaste statt „Speichern“. *@
+            <button type="submit" class="mat-btn mat-btn--secondary mat-btn--sm" form="unlock-form">@L["User.Unlock"]</button>
         </div>
     }
 
     <div class="mat-card">
         <div class="mat-card__body mat-form">
-            <mat-field name="Username" label="@L["User.Username"]" value="@Model.Username" required autocomplete="off" msg-required="@L["User.Error.UsernameRequired"]" />
-            <mat-field name="DisplayName" label="@L["User.DisplayName"]" value="@Model.DisplayName" optional autocomplete="off" />
-            <mat-field name="Email" kind="email" label="@L["User.Email"]" value="@Model.Email" optional autocomplete="off" />
+            <mat-field name="Username" label="@L["User.Username"]" value="@Model.Username" required disabled="@Model.ReadOnly" autocomplete="off" msg-required="@L["User.Error.UsernameRequired"]" />
+            <mat-field name="DisplayName" label="@L["User.DisplayName"]" value="@Model.DisplayName" optional disabled="@Model.ReadOnly" autocomplete="off" />
+            <mat-field name="Email" kind="email" label="@L["User.Email"]" value="@Model.Email" optional disabled="@Model.ReadOnly" autocomplete="off" />
             @if (Model.IsSelf)
             {
                 @* Das eigene Konto lässt sich nicht abschalten; ein gesperrter Schalter schickt nichts mit. *@
                 <input type="hidden" name="IsActive" value="true" />
             }
-            <mat-field name="IsActive" kind="switch" label="@L["User.IsActive"]" value="@Model.IsActive" disabled="@Model.IsSelf" />
+            <mat-field name="IsActive" kind="switch" label="@L["User.IsActive"]" value="@Model.IsActive" disabled="@(Model.IsSelf || Model.ReadOnly)" />
         </div>
     </div>
 
     <div class="mat-card">
         <div class="mat-card__head">@UiHtml.Icon("lock")<h2 class="mat-card__title">@L["User.Password"]</h2></div>
         <div class="mat-card__body mat-form">
-            <mat-field name="Password" kind="password" label="@L[Model.IsNew ? "User.Password" : "ChangePassword.New"]" required="@Model.IsNew" optional="@(!Model.IsNew)" autocomplete="new-password"
+            <mat-field name="Password" kind="password" label="@L[Model.IsNew ? "User.Password" : "ChangePassword.New"]" required="@Model.IsNew" optional="@(!Model.IsNew)" disabled="@Model.ReadOnly" autocomplete="new-password"
                        hint="@(Model.IsNew ? L["ChangePassword.Hint", Model.MinPasswordLength].Value : L["User.PasswordKeep"].Value)" msg-required="@L["User.Error.PasswordRequired"]" />
-            <mat-field name="MustChangePassword" kind="switch" label="@L["User.MustChangePassword"]" value="@Model.MustChangePassword" />
+            <mat-field name="MustChangePassword" kind="switch" label="@L["User.MustChangePassword"]" value="@Model.MustChangePassword" disabled="@Model.ReadOnly" />
         </div>
     </div>
 
@@ -49,14 +57,32 @@
                 @foreach (var role in Model.Roles)
                 {
                     <label class="mat-choice">
-                        <input type="checkbox" name="RoleIds" value="@role.Id" checked="@Model.RoleIds.Contains(role.Id)" />
+                        <input type="checkbox" name="RoleIds" value="@role.Id" checked="@Model.RoleIds.Contains(role.Id)" disabled="@(Model.ReadOnly || !Model.CanGrant(role))" />
                         <span><strong>@role.Name</strong>@if (!string.IsNullOrEmpty(role.Description)) { <small>@role.Description</small> }</span>
                     </label>
                 }
             </fieldset>
+            @if (!Model.ReadOnly && !Model.Roles.All(Model.CanGrant))
+            {
+                <p class="mat-hint">@L["User.Error.RoleMoreRights"]</p>
+            }
         </div>
     </div>
 
-    <mat-buttons save="@L["Common.Save"]" back="/Admin/Users" back-label="@L["Common.Back"]"
-                 delete-handler="@(Model.IsNew || Model.IsSelf ? null : "Delete")" delete-confirm="@L["User.DeleteQuestion", Model.Heading]" />
+    @if (Model.ReadOnly)
+    {
+        <div class="mat-btn-row mat-btn-row--form">
+            <a class="mat-btn mat-btn--secondary" href="/Admin/Users">@UiHtml.Icon("back")<span>@L["Common.Back"]</span></a>
+        </div>
+    }
+    else
+    {
+        <mat-buttons save="@L["Common.Save"]" back="/Admin/Users" back-label="@L["Common.Back"]"
+                     delete-handler="@(Model.IsNew || Model.IsSelf ? null : "Delete")" delete-confirm="@L["User.DeleteQuestion", Model.Heading]" />
+    }
 </form>
+
+@if (Model.IsLocked && !Model.ReadOnly)
+{
+    <form method="post" id="unlock-form" asp-page-handler="Unlock" asp-route-id="@Model.Id"></form>
+}

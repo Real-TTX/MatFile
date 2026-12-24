@@ -281,7 +281,7 @@ public sealed class AuthService
     {
         var roles = await _db.UserRole
             .Where(ur => ur.UserId == user.Id)
-            .Select(ur => ur.Role!)
+            .Select(ur => new { ur.Role!.Name, ur.Role.Permissions })
             .ToListAsync();
 
         var claims = new List<Claim>
@@ -317,7 +317,7 @@ public sealed class AuthService
 
     /// <summary>
     /// Prüft bei jeder Anfrage, ob die Sitzung in der Datenbank noch gültig ist,
-    /// und verlängert sie gleitend.
+    /// verlängert sie gleitend und liest die Rechte neu.
     /// </summary>
     public static async Task ValidatePrincipalAsync(CookieValidatePrincipalContext context)
     {
@@ -365,6 +365,12 @@ public sealed class AuthService
         {
             await db.SaveChangesAsync();
         }
+
+        // Die Rechte im Cookie sind die der Anmeldung; gelten sollen die von jetzt, damit eine entzogene Rolle sofort wirkt.
+        // Den Kennwortwechsel hat die Anmeldung entschieden (wer über MatIdentity kam, muss keinen machen): was sie nicht verlangt hat, kommt nicht dazu.
+        var auth = services.GetRequiredService<AuthService>();
+        context.ReplacePrincipal(await auth.BuildPrincipalAsync(
+            session.User, token, throughIdentity: !context.Principal.RequiresPasswordChange()));
     }
 
     private static async Task Reject(CookieValidatePrincipalContext context)

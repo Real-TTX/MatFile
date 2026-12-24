@@ -24,7 +24,6 @@ public class ChangePasswordModel : PageModel
     public PasswordInput Input { get; set; } = new();
 
     public string? ErrorMessage { get; private set; }
-    public string? SuccessMessage { get; private set; }
     public bool MustChange => User.RequiresPasswordChange();
     public int MinPasswordLength => _config.Settings.MinPasswordLength;
 
@@ -59,9 +58,8 @@ public class ChangePasswordModel : PageModel
             return Page();
         }
 
-        Input = new PasswordInput();
-        ModelState.Clear();
-        SuccessMessage = _text["ChangePassword.Success"];
-        return Page();
+        // Weiter in die App: nach einem erzwungenen Wechsel gäbe es von dieser Seite sonst keinen Weg hinaus.
+        TempData["Flash"] = _text["ChangePassword.Success"].Value;
+        return Redirect("/");
     }
 }

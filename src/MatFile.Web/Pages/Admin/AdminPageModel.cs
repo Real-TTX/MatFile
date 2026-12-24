@@ -1,4 +1,5 @@
 using MatUi.Razor;
+using Microsoft.AspNetCore.Mvc.RazorPages;
 using Microsoft.Extensions.Localization;
 using ListQuery = MatFile.Web.Controls.ListQuery;
 
@@ -19,4 +20,18 @@ public abstract class AdminPageModel(IStringLocalizer<SharedResource> text) : Ui
         Page = MatUi.Razor.ListQuery.Page(Request),
         PageSize = PageSize
     };
+
+    /// <summary>
+    /// Die Seite noch einmal, mit ihren Fehlern. Ein Kennwortfeld kommt dabei immer leer zurück; war etwas eingetippt, steht das am Feld -
+    /// sonst ginge das Kennwort beim nächsten Speichern still verloren.
+    /// </summary>
+    protected PageResult PageWithErrors(string? password)
+    {
+        if (!string.IsNullOrEmpty(password) && ModelState["Password"]?.Errors.Count is null or 0)
+        {
+            AddError("Password", T("Common.PasswordAgain"));
+        }
+
+        return Page();
+    }
 }

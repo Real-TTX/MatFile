@@ -119,6 +119,7 @@
   <data name="Common.All"><value>All</value></data>
   <data name="Common.Never"><value>never</value></data>
   <data name="Common.NotFound"><value>The record was not found.</value></data>
+  <data name="Common.PasswordAgain"><value>Please enter the password again.</value></data>
 
   <data name="Admin.Title"><value>Administration</value></data>
   <data name="Admin.Users"><value>Users</value></data>
@@ -155,6 +156,8 @@
   <data name="User.Error.SelfDelete"><value>You cannot delete your own account.</value></data>
   <data name="User.Error.SelfDeactivate"><value>You cannot deactivate your own account.</value></data>
   <data name="User.Error.LastAdministrator"><value>The last active administrator must keep their permissions.</value></data>
+  <data name="User.Error.MoreRights"><value>This account has more permissions than you. Only someone who manages roles can change it.</value></data>
+  <data name="User.Error.RoleMoreRights"><value>You can only assign roles whose permissions you have yourself.</value></data>
 
   <data name="Role.Name"><value>Name</value></data>
   <data name="Role.Description"><value>Description</value></data>
@@ -213,6 +216,7 @@
 
   <data name="Root.ClearPassword"><value>Remove stored password</value></data>
   <data name="Root.Error.HostRequired"><value>Please enter a server or address.</value></data>
+  <data name="Root.Error.PasswordForTarget"><value>The server or user has changed. Please enter the password again.</value></data>
   <data name="Root.Error.NotReachable"><value>The connection could not be established.</value></data>
 
   <data name="Access.CanRead"><value>Read</value></data>
@@ -291,6 +295,9 @@
   <data name="Explorer.AddBookmark"><value>Add to favorites</value></data>
   <data name="Explorer.RemoveBookmark"><value>Remove favorite</value></data>
   <data name="Explorer.Download"><value>Download</value></data>
+  <data name="Explorer.DownloadFailed"><value>The download failed. Refresh the folder and try again.</value></data>
+  <data name="Explorer.DropUnreadable"><value>Could not be read and was skipped: {0}</value></data>
+  <data name="Explorer.EncodingReadOnly"><value>Not UTF-8: this file can be viewed here, but not edited.</value></data>
   <data name="Explorer.Open"><value>Open</value></data>
   <data name="Explorer.CopyPath"><value>Copy path</value></data>
   <data name="Explorer.Copied"><value>Path copied</value></data>

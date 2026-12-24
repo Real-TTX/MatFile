@@ -132,10 +132,13 @@ function activity(tab, entry) {
 
 /** Eigenschaften eines Eintrags oder des offenen Ordners, wo es sie gibt samt Zugriffsrechten. */
 export async function showProperties(tab, entry) {
+    // Bis zum Speichern kann im Tab ein anderer Ordner stehen.
+    const { rootId } = tab;
     const path = entry ? entry.path : tab.path;
+    const title = entry ? entry.name : tabTitle(tab);
     const facts = [
         [t('Type'), entry ? typeName(entry) : t('Folder')],
-        [t('Path'), fullPath(tab.rootId, path)]
+        [t('Path'), fullPath(rootId, path)]
     ];
 
     if (entry && !entry.isDirectory) {
@@ -147,7 +150,7 @@ export async function showProperties(tab, entry) {
     }
 
     // Rechte kennen nur manche Speicherarten - lokal, SFTP und FTP mit SITE CHMOD.
-    const access = await api.permissions(tab.rootId, path).catch(() => null);
+    const access = await api.permissions(rootId, path).catch(() => null);
     const grid = access?.supported ? permissionGrid(access) : null;
     const canSave = !!grid && access.canChange;
 
@@ -156,7 +159,7 @@ export async function showProperties(tab, entry) {
     }
 
     await openDialog({
-        title: entry ? entry.name : tabTitle(tab),
+        title,
         icon: 'info',
         body: el('div', { class: 'mat-form' }, factList(facts), grid?.element),
         buttons: canSave
@@ -164,7 +167,7 @@ export async function showProperties(tab, entry) {
             : [{ label: t('Close'), value: null, kind: 'primary' }],
         validate: async () => {
             try {
-                await api.savePermissions(tab.rootId, path, grid.mode());
+                await api.savePermissions(rootId, path, grid.mode());
                 flash(t('Saved'));
                 return true;
             } catch (error) {

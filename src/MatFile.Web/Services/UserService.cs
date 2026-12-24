@@ -6,7 +6,8 @@ using Microsoft.Extensions.Localization;
 
 namespace MatFile.Web.Services;
 
-public record SaveResult(bool Success, string? Error = null, long Id = 0);
+/// <summary>Ergebnis eines Speicherns; <see cref="Field"/>: das Feld, an das der Fehler gehört (sonst gilt er dem ganzen Formular).</summary>
+public record SaveResult(bool Success, string? Error = null, long Id = 0, string? Field = null);
 
 /// <summary>Eine Person, die MatIdentity angemeldet hat: Kennung (sub), E-Mail, Name, Benutzername und - wenn MatIdentity die Rolle bestimmt - die Rolle.</summary>
 public record ExternalIdentity(string Subject, string? Email, string? Name, string? PreferredUserName, string? Role);
@@ -349,6 +350,27 @@ public sealed class UserService
     public Task<List<Role>> GetAllRolesAsync()
         => _db.Role.AsNoTracking().OrderBy(r => r.Name).ToListAsync();
 
+    /// <summary>
+    /// Bis zu welchen Rechten jemand Konten verwaltet: mit „Rollen verwalten“ (das hat auch der Administrator) ohne Grenze, sonst nur bis zu
+    /// den eigenen. Ohne diese Grenze machte sich jeder mit „Benutzer verwalten“ selbst zum Administrator.
+    /// </summary>
+    public async Task<Permission> GetLimitAsync(long currentUserId)
+    {
+        var own = await PermissionsOfAsync(currentUserId);
+        return own.HasFlag(Permission.ManageRoles) ? Permission.All : own;
+    }
+
+    /// <summary>
+    /// Darf jemand mit dieser Grenze (<see cref="GetLimitAsync"/>) eine Rolle mit <paramref name="permissions"/> vergeben?
+    /// „Explorer benutzen“ zählt nicht: das hat jedes gewöhnliche Konto, und wer nur Benutzer verwaltet, soll genau die verwalten können.
+    /// </summary>
+    public static bool IsWithin(Permission permissions, Permission limit)
+        => (permissions & Permission.All & ~(limit | Permission.UseExplorer)) == Permission.None;
+
+    /// <summary>Darf jemand mit dieser Grenze dieses Konto ändern?</summary>
+    public async Task<bool> CanManageAsync(long id, Permission limit)
+        => IsWithin(await PermissionsOfAsync(id), limit);
+
     public async Task<SaveResult> SaveAsync(
         long? id,
         string username,
@@ -363,6 +385,17 @@ public sealed class UserService
         username = username.Trim();
         displayName = string.IsNullOrWhiteSpace(displayName) ? username : displayName.Trim();
 
+        var limit = await GetLimitAsync(currentUserId);
+        if (id is { } target && !await CanManageAsync(target, limit))
+        {
+            return new SaveResult(false, _text["User.Error.MoreRights"]);
+        }
+
+        if (!IsWithin(await PermissionsOfRolesAsync(roleIds), limit))
+        {
+            return new SaveResult(false, _text["User.Error.RoleMoreRights"]);
+        }
+
         if (await _db.User.AnyAsync(u => u.Username == username && u.Id != id))
         {
             return new SaveResult(false, _text["User.Error.UsernameTaken"]);
@@ -370,7 +403,7 @@ public sealed class UserService
 
         if (!string.IsNullOrEmpty(newPassword) && newPassword.Length < _config.Settings.MinPasswordLength)
         {
-            return new SaveResult(false, _text["ChangePassword.TooShort", _config.Settings.MinPasswordLength]);
+            return new SaveResult(false, _text["ChangePassword.TooShort", _config.Settings.MinPasswordLength], Field: "Password");
         }
 
         User user;
@@ -389,13 +422,7 @@ public sealed class UserService
                 return new SaveResult(false, _text["User.Error.SelfDeactivate"]);
             }
 
-            var keepsAdminRole = await KeepsAdministratorAsync(roleIds);
-            if (!keepsAdminRole && await IsLastAdministratorAsync(userId))
-            {
-                return new SaveResult(false, _text["User.Error.LastAdministrator"]);
-            }
-
-            if (!isActive && await IsLastAdministratorAsync(userId))
+            if (await IsLastAdministratorAsync(userId, isActive ? await PermissionsOfRolesAsync(roleIds) : Permission.None))
             {
                 return new SaveResult(false, _text["User.Error.LastAdministrator"]);
             }
@@ -434,8 +461,8 @@ public sealed class UserService
 
         await UpdateRolesAsync(user, roleIds);
 
-        // Wird ein Benutzer deaktiviert, sollen laufende Sitzungen sofort enden.
-        if (!isActive)
+        // Laufende Sitzungen enden sofort, wenn das Konto deaktiviert wird oder jemand anders ein neues Kennwort setzt.
+        if (!isActive || (!string.IsNullOrEmpty(newPassword) && user.Id != currentUserId))
         {
             await RevokeSessionsAsync(user.Id);
         }
@@ -456,6 +483,11 @@ public sealed class UserService
             return new SaveResult(false, _text["Common.NotFound"]);
         }
 
+        if (!await CanManageAsync(id, await GetLimitAsync(currentUserId)))
+        {
+            return new SaveResult(false, _text["User.Error.MoreRights"]);
+        }
+
         if (await IsLastAdministratorAsync(id))
         {
             return new SaveResult(false, _text["User.Error.LastAdministrator"]);
@@ -466,12 +498,17 @@ public sealed class UserService
         return new SaveResult(true);
     }
 
-    public async Task<SaveResult> UnlockAsync(long id)
+    public async Task<SaveResult> UnlockAsync(long id, long currentUserId)
     {
         var user = await _db.User.FirstOrDefaultAsync(u => u.Id == id);
         if (user is null)
         {
             return new SaveResult(false, _text["Common.NotFound"]);
+        }
+
+        if (!await CanManageAsync(id, await GetLimitAsync(currentUserId)))
+        {
+            return new SaveResult(false, _text["User.Error.MoreRights"]);
         }
 
         user.LockoutUntil = null;
@@ -510,43 +547,38 @@ public sealed class UserService
         await _db.SaveChangesAsync();
     }
 
-    private async Task<bool> KeepsAdministratorAsync(IReadOnlyList<long> roleIds)
+    /// <summary>Die Rechte aller Rollen eines Kontos zusammen.</summary>
+    private async Task<Permission> PermissionsOfAsync(long userId)
+        => Combine(await _db.UserRole.Where(ur => ur.UserId == userId).Select(ur => ur.Role!.Permissions).ToListAsync());
+
+    private async Task<Permission> PermissionsOfRolesAsync(IReadOnlyList<long> roleIds)
+        => Combine(await _db.Role.Where(r => roleIds.Contains(r.Id)).Select(r => r.Permissions).ToListAsync());
+
+    private static Permission Combine(IEnumerable<Permission> permissions)
+        => permissions.Aggregate(Permission.None, (all, one) => all | one);
+
+    /// <summary>
+    /// Verlöre MatFile mit diesem Benutzer den letzten aktiven Administrator? Es braucht jemanden, der Benutzer verwaltet, und jemanden, der
+    /// Rollen verwaltet - ohne den ließe sich ein volles Recht nie wieder vergeben (<see cref="GetLimitAsync"/>).
+    /// <paramref name="kept"/>: die Rechte, die der Benutzer behält.
+    /// </summary>
+    private async Task<bool> IsLastAdministratorAsync(long userId, Permission kept = Permission.None)
     {
-        if (roleIds.Count == 0)
+        foreach (var permission in new[] { Permission.ManageUsers, Permission.ManageRoles })
         {
-            return false;
+            if (kept.HasFlag(permission))
+            {
+                continue;
+            }
+
+            var holders = _db.UserRole.Where(ur => (ur.Role!.Permissions & permission) == permission);
+            if (await holders.AnyAsync(ur => ur.UserId == userId)
+                && !await holders.AnyAsync(ur => ur.UserId != userId && ur.User!.IsActive))
+            {
+                return true;
+            }
         }
 
-        return await _db.Role
-            .Where(r => roleIds.Contains(r.Id))
-            .AnyAsync(r => (r.Permissions & Permission.ManageUsers) == Permission.ManageUsers);
-    }
-
-    /// <summary>Prüft, ob der Benutzer der letzte aktive Administrator ist.</summary>
-    private async Task<bool> IsLastAdministratorAsync(long userId)
-    {
-        var adminRoleIds = await _db.Role
-            .Where(r => (r.Permissions & Permission.ManageUsers) == Permission.ManageUsers)
-            .Select(r => r.Id)
-            .ToListAsync();
-
-        if (adminRoleIds.Count == 0)
-        {
-            return false;
-        }
-
-        var isAdmin = await _db.UserRole.AnyAsync(ur => ur.UserId == userId && adminRoleIds.Contains(ur.RoleId));
-        if (!isAdmin)
-        {
-            return false;
-        }
-
-        var otherAdmins = await _db.UserRole
-            .Where(ur => ur.UserId != userId && adminRoleIds.Contains(ur.RoleId) && ur.User!.IsActive)
-            .Select(ur => ur.UserId)
-            .Distinct()
-            .CountAsync();
-
-        return otherAdmins == 0;
+        return false;
     }
 }

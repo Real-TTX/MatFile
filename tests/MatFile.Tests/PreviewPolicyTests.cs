@@ -1,3 +1,4 @@
+using System.Text;
 using MatFile.Web.Storage;
 
 namespace MatFile.Tests;
@@ -45,4 +46,35 @@ public class PreviewPolicyTests
     [InlineData("archiv.zip")]
     public void InlineContentType_verweigert_alles_andere(string name)
         => Assert.Null(PreviewPolicy.InlineContentType(name));
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("Größe 🙂 €")]
+    public void DecodeText_liest_utf8_mit_und_ohne_bom(string text)
+    {
+        Assert.Equal((text, true), PreviewPolicy.DecodeText(Encoding.UTF8.GetBytes(text), truncated: false));
+        Assert.Equal((text, true), PreviewPolicy.DecodeText(Encoding.UTF8.GetBytes('\uFEFF' + text), truncated: false));
+    }
+
+    [Fact]
+    public void DecodeText_macht_anderes_lesbar_aber_nicht_zu_utf8()
+    {
+        // Windows-1252: jedes Umlaut-Byte für sich ist kein UTF-8.
+        Assert.Equal(("Größe", false), PreviewPolicy.DecodeText([0x47, 0x72, 0xF6, 0xDF, 0x65], truncated: false));
+
+        // UTF-16 aus dem Windows-Editor, in beiden Reihenfolgen.
+        foreach (var encoding in new[] { Encoding.Unicode, Encoding.BigEndianUnicode })
+        {
+            Assert.Equal(("Größe", false), PreviewPolicy.DecodeText([.. encoding.GetPreamble(), .. encoding.GetBytes("Größe")], truncated: false));
+        }
+    }
+
+    [Fact]
+    public void DecodeText_verzeiht_ein_angeschnittenes_zeichen_nur_beim_kuerzen()
+    {
+        var cut = Encoding.UTF8.GetBytes("abcü")[..^1];
+
+        Assert.Equal(("abc", true), PreviewPolicy.DecodeText(cut, truncated: true));
+        Assert.False(PreviewPolicy.DecodeText(cut, truncated: false).IsUtf8);
+    }
 }

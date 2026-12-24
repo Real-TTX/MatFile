@@ -26,7 +26,13 @@ export function newSearch(rootId, path) {
         error: null,
         hits: [],
         received: 0,
-        timer: null
+        timer: null,
+
+        // Womit der Lauf begann - das Formular kann inzwischen etwas anderes sagen.
+        runRootId: null,
+        runTerm: '',
+        // Nummer des Laufs: Antworten eines früheren zählen nicht mehr.
+        run: 0
     };
 }
 
@@ -42,9 +48,12 @@ export async function startSearch(search, onUpdate) {
         api.cancelSearch(search.id).catch(() => { });
     }
 
+    const { run } = search;
+
     Object.assign(search, {
         id: null, state: 'running', percent: 0, folders: 0, files: 0,
-        current: '', total: 0, truncated: false, error: null, hits: [], received: 0
+        current: '', total: 0, truncated: false, error: null, hits: [], received: 0,
+        runRootId: search.scopeRootId, runTerm: search.term.trim()
     });
 
     onUpdate();
@@ -58,35 +67,41 @@ export async function startSearch(search, onUpdate) {
             includeHidden: search.hidden
         });
 
+        // Inzwischen neu gestartet oder geschlossen: diesen Lauf braucht niemand mehr.
+        if (search.run !== run) {
+            api.cancelSearch(started.searchId).catch(() => { });
+            return;
+        }
+
         search.id = started.searchId;
     } catch (error) {
+        fail(search, run, error, onUpdate);
+        return;
+    }
+
+    await poll(search, run, onUpdate);
+}
+
+function fail(search, run, error, onUpdate) {
+    if (search.run === run) {
         search.state = 'failed';
         search.error = error && error.code;
         onUpdate();
-        return;
-    }
-
-    await poll(search, onUpdate);
-
-    if (search.state === 'running') {
-        search.timer = setInterval(() => poll(search, onUpdate), POLL_MS);
     }
 }
 
-async function poll(search, onUpdate) {
-    if (!search.id) {
-        return;
-    }
-
+/** Fragt den Stand ab. Die nächste Frage geht erst nach der Antwort hinaus, sonst kämen Treffer doppelt. */
+async function poll(search, run, onUpdate) {
     let snapshot;
 
     try {
         snapshot = await api.searchStatus(search.id, search.received);
     } catch (error) {
-        search.state = 'failed';
-        search.error = error && error.code;
-        stopPolling(search);
-        onUpdate();
+        fail(search, run, error, onUpdate);
+        return;
+    }
+
+    if (search.run !== run) {
         return;
     }
 
@@ -103,8 +118,8 @@ async function poll(search, onUpdate) {
     search.state = snapshot.state;
     search.error = snapshot.error;
 
-    if (snapshot.state !== 'running') {
-        stopPolling(search);
+    if (snapshot.state === 'running') {
+        search.timer = setTimeout(() => poll(search, run, onUpdate), POLL_MS);
     }
 
     onUpdate();
@@ -117,11 +132,11 @@ export function cancelSearch(search) {
     }
 }
 
-export function stopPolling(search) {
-    if (search && search.timer) {
-        clearInterval(search.timer);
-        search.timer = null;
-    }
+/** Beendet das Nachfragen; eine Antwort, die noch unterwegs ist, gilt nicht mehr. */
+function stopPolling(search) {
+    clearTimeout(search.timer);
+    search.timer = null;
+    search.run++;
 }
 
 /** Tab wird geschlossen: nicht weiter fragen und die Gegenseite entlasten. */

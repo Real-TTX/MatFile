@@ -113,7 +113,7 @@ function updateSearch(tab) {
     const running = isRunning(search);
 
     view.state.textContent = idle ? '' : stateText(search);
-    view.current.textContent = running && search.current ? `${rootName(search.scopeRootId)}/${search.current}` : '';
+    view.current.textContent = running && search.current ? `${rootName(search.runRootId)}/${search.current}` : '';
     view.track.hidden = !running;
     view.meter.style.setProperty('--mat-meter', `${search.percent}%`);
     view.stop.hidden = !running;
@@ -138,8 +138,7 @@ function highlighted(text, needle) {
 }
 
 function hitRow(tab, hit) {
-    const rootId = tab.search.scopeRootId;
-    const term = tab.search.term.trim();
+    const { runRootId: rootId, runTerm: term } = tab.search;
 
     return el('li', { class: 'mf-hit' },
         fileIcon(hit),

@@ -76,8 +76,8 @@ mit 403 antworten; bedient werden sie von der Oberflächenprüfung.
 
 ## Oberflächenprüfung im Browser
 
-In `tests/ui` liegen zwei Prüfungen mit `playwright-core` und dessen eigener Headless-Shell – nie
-mit einem installierten Edge oder Chrome. Die CI führt beide bei jedem Push gegen die gebaute
+In `tests/ui` liegen drei Prüfungen mit `playwright-core` und dessen eigener Headless-Shell – nie
+mit einem installierten Edge oder Chrome. Die CI führt alle bei jedem Push gegen die gebaute
 Anwendung aus und hebt die Bilder im Artefakt `testergebnis` auf.
 
 ```powershell
@@ -87,14 +87,16 @@ npm run browser      # einmalig: die Headless-Shell holen
 
 node files.mjs --base http://localhost:2223 --storage /storage/sample
 node pages.mjs --base http://localhost:2223 --storage /storage/sample --shots .\bilder
+node pitfalls.mjs --base http://localhost:2223 --storage /storage/sample
 ```
 
 | Skript | Prüft |
 |---|---|
 | `files.mjs` | Bedient den Explorer wie ein Mensch: Speicherort über die Verwaltung anlegen (Verbindungstest, Ordnerauswahl), Ordner und Dateien anlegen, Dateien und ganze Ordner hochladen, Überschreiben mit „für alle“, Ablegen mit der Maus, Umbenennen, Kopieren, Ausschneiden, Packen, Suche im eigenen Tab, Editor samt Schließen direkt nach dem Speichern, Favoriten, Kacheln, Details, Löschen. Arbeitet in einem eigenen Unterordner und räumt ihn wieder weg |
 | `pages.mjs` | Jede Seite in vier Größen (PC, schmal, Tablet, Handy; hell und dunkel, Deutsch und Englisch): nichts läuft seitlich über, der Inhalt beginnt oben, das Menü lässt sich als Schublade öffnen, der Browser meldet keinen Fehler. Dazu ein Benutzer ohne Verwaltungsrechte: kein Weg in die Verwaltung, direkte Aufrufe enden mit 403 |
+| `pitfalls.mjs` | Stellt Fälle nach, in denen man Daten verlieren oder steckenbleiben könnte: Löschen bei Filter und Wechsel des Speicherorts, alte Zeichenkodierung, Windows-Zeilenenden, große Auswahl herunterladen, angeheftete Tabs, späte Antworten, Ordnerbaum, erzwungener Kennwortwechsel, gesperrter Benutzer |
 
-Beide nehmen `--user` und `--password` (Vorgabe `admin` / `admin`) und enden mit Exitcode 1,
+Alle nehmen `--user` und `--password` (Vorgabe `admin` / `admin`) und enden mit Exitcode 1,
 sobald etwas nicht stimmt.
 
 Ohne Browser und ohne Server laufen zwei kleine Prüfungen:

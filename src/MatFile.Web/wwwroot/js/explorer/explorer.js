@@ -1,10 +1,10 @@
 // MatFile Explorer: Tabs, Navigation, Auswahl und Dateioperationen.
 import { api, formatSize, errorText } from './api.js';
-import { t, el, icon, iconButton, flash, emptyState, askName, askConfirm, openDialog, openMenu, openMenuAt, factList } from '../ui.js';
+import { t, el, icon, iconButton, flash, emptyState, askName, askConfirm, openDialog, openMenu, openMenuAt, closeMenu, factList } from '../ui.js';
 import {
     state, rights, activeTab, isFolderTab, createTab, permissions, rootOf, rootName, tabTitle, fullPath, visibleEntries, selectedEntries
 } from './state.js';
-import { initSidebar, renderRoots, renderBookmarks, checkOnline, highlight, addBookmark } from './sidebar.js';
+import { initSidebar, renderRoots, renderBookmarks, checkOnline, highlight, addBookmark, refreshFolder, refreshBranch, refreshTree } from './sidebar.js';
 import { loadSpaces, renderOverview, updatePlace } from './overview.js';
 import { renderSearch, runSearch } from './searchview.js';
 import { newSearch, disposeSearch } from './search.js';
@@ -12,6 +12,7 @@ import { listFrame, listRow, gridFrame, gridTile } from './listing.js';
 import { renderDetails, showProperties, detailsVisible, setOverlay, isWide, onWidthChange } from './details.js';
 import { uploadFiles, fromInput, fromDrop, trackJob, onTransfersFinished } from './transfers.js';
 import { openPreview, isPreviewOpen } from './preview.js';
+import { downloadFile, downloadZip } from './download.js';
 
 const page = {
     tabs: document.getElementById('mf-tabs'),
@@ -30,17 +31,29 @@ const fail = error => flash(errorText(error?.code), true);
 
 // ---------------------------------------------------------------- Tabs
 
+/** Der Tab, dessen Inhalt gerade dasteht. */
+let front = null;
+
 async function activate(index) {
     if (index < 0 || index >= state.tabs.length) {
         return;
     }
 
+    // Alle Tabs teilen sich eine Fläche: jeder merkt sich seine Stelle selbst.
+    if (front) {
+        front.scroll = page.content.scrollTop;
+    }
+
     state.active = index;
     const tab = activeTab();
+    front = tab;
     renderAll();
+    page.content.scrollTop = tab.scroll;
 
     if (isFolderTab(tab) && !tab.loaded && !tab.loading) {
         await navigate(tab, tab.rootId, tab.path);
+    } else {
+        refreshStale();
     }
 }
 
@@ -219,14 +232,12 @@ let requestNumber = 0;
 /**
  * Lädt einen Ordner in den Tab.
  * @param options.history false beim Blättern im Verlauf
- * @param options.keep    true beim Aktualisieren: Auswahl, Filter und Stelle bleiben
+ * @param options.keep    true beim Aktualisieren desselben Ordners: Auswahl, Filter und Stelle bleiben
  */
 async function navigate(tab, rootId, path, { history = true, keep = false } = {}) {
     const request = ++requestNumber;
-    const scroll = page.content.scrollTop;
 
-    tab.request = request;
-    tab.loading = true;
+    Object.assign(tab, { request, loading: true, leaving: !keep, stale: false });
     renderBusy();
 
     try {
@@ -251,15 +262,11 @@ async function navigate(tab, rootId, path, { history = true, keep = false } = {}
             entries: data.entries,
             selection: new Set(kept ? [...tab.selection].filter(item => kept.has(item)) : []),
             anchor: kept?.has(tab.anchor) ? tab.anchor : null,
+            cursor: kept?.has(tab.cursor) ? tab.cursor : null,
             filter: keep ? tab.filter : '',
             loaded: true,
             error: null
         });
-
-        if (history) {
-            tab.history = [...tab.history.slice(0, tab.historyIndex + 1), { rootId: tab.rootId, path: tab.path }];
-            tab.historyIndex = tab.history.length - 1;
-        }
     } catch (error) {
         if (tab.request !== request) {
             return;
@@ -273,14 +280,54 @@ async function navigate(tab, rootId, path, { history = true, keep = false } = {}
         });
     }
 
+    // Auch ein Ordner, der sich nicht öffnen lässt, gehört in den Verlauf: sonst führte „Zurück“ an dem davor vorbei.
+    if (history) {
+        tab.history = [...tab.history.slice(0, tab.historyIndex + 1), { rootId: tab.rootId, path: tab.path }];
+        tab.historyIndex = tab.history.length - 1;
+    }
+
     tab.loading = false;
+    tab.leaving = false;
+
+    if (!keep) {
+        tab.scroll = 0;
+    }
+
+    if (!tab.error) {
+        refreshFolder(tab.rootId, tab.path, tab.entries);
+    }
 
     if (tab === activeTab()) {
+        const scroll = keep ? page.content.scrollTop : 0;
+
+        // Ein offenes Menü meint noch einen Eintrag des vorigen Ordners.
+        if (!keep) {
+            closeMenu(true);
+        }
+
         renderAll();
-        page.content.scrollTop = keep ? scroll : 0;
+        page.content.scrollTop = scroll;
     }
 
     persistTabs();
+    refreshStale();
+}
+
+/** Dateien haben sich geändert: der offene Ordner lädt gleich neu, die übrigen Tabs, sobald sie wieder vorn sind. */
+function contentChanged() {
+    markStale();
+    refreshStale();
+}
+
+const markStale = () => state.tabs.forEach(tab => { tab.stale = true; });
+
+/** Was gerade lädt, bleibt ungestört: navigate() fragt am Ende hier noch einmal nach. */
+function refreshStale() {
+    const tab = activeTab();
+
+    if (isFolderTab(tab) && tab.stale && !tab.loading) {
+        reload();
+    }
 }
 
 /** Einen Ordner im offenen Tab zeigen; ohne Tab in einem neuen. */
@@ -298,12 +345,17 @@ function open(rootId, path) {
     return navigate(tab, rootId, path);
 }
 
+/** Stelle im Verlauf für Zurück (-1) und Vorwärts (1). Die Übersicht steht nicht darin: von dort geht es zurück in den Ordner davor. */
+const historyStep = (tab, step) => tab.historyIndex + (tab.kind === 'overview' && step < 0 ? 0 : step);
+
+const canStep = (tab, step) => !!tab?.history[historyStep(tab, step)];
+
 function goHistory(step) {
     const tab = activeTab();
-    const target = isFolderTab(tab) ? tab.history[tab.historyIndex + step] : null;
 
-    if (target) {
-        tab.historyIndex += step;
+    if (canStep(tab, step)) {
+        tab.historyIndex = historyStep(tab, step);
+        const target = tab.history[tab.historyIndex];
         navigate(tab, target.rootId, target.path, { history: false });
     }
 }
@@ -333,16 +385,34 @@ async function reload() {
     }
 }
 
-/** Neu laden und den genannten Eintrag wählen - nach dem Anlegen und Umbenennen. */
-async function reloadAndSelect(path) {
-    const tab = activeTab();
-    tab.filter = '';
-    await navigate(tab, tab.rootId, tab.path, { history: false, keep: true });
+/**
+ * Neu laden und den genannten Eintrag wählen - nach dem Anlegen und Umbenennen. Liefert den Eintrag.
+ * Zeigt der Tab inzwischen einen anderen Ordner oder ist er auf dem Weg dorthin, bleibt er dabei.
+ */
+async function reloadAndSelect(tab, rootId, folder, path) {
+    markStale();
 
-    if (tab.entries.some(entry => entry.path === path)) {
-        selectOnly(path);
-        scrollToEntry(path);
+    if (!isFolderTab(tab) || tab.leaving || tab.rootId !== rootId || tab.path !== folder) {
+        refreshStale();
+        return null;
     }
+
+    tab.filter = '';
+    await navigate(tab, rootId, folder, { history: false, keep: true });
+    return showEntry(tab, path);
+}
+
+/** Wählt einen Eintrag und zeigt ihn. Liefert null, wenn der Tab nicht mehr vorn ist oder ihn nicht hat. */
+function showEntry(tab, path) {
+    const entry = tab === activeTab() && isFolderTab(tab) && tab.entries.find(item => item.path === path);
+
+    if (!entry) {
+        return null;
+    }
+
+    selectOnly(path);
+    scrollToEntry(path);
+    return entry;
 }
 
 async function reloadRoots() {
@@ -350,25 +420,37 @@ async function reloadRoots() {
     renderRoots();
     checkOnline(placeChanged);
 
-    // Ein Speicherort ist weg: seine Tabs zeigen stattdessen die Übersicht.
-    state.tabs.filter(tab => tab.rootId !== null && !rootOf(tab.rootId))
-        .forEach(tab => Object.assign(tab, createTab('overview'), { id: tab.id }));
+    // Ein Speicherort ist weg: seine Tabs zeigen stattdessen die Übersicht, und seine Favoriten gibt es nicht mehr.
+    state.tabs.filter(tab => tab.rootId !== null && !rootOf(tab.rootId)).forEach(tab => {
+        if (tab.search) {
+            disposeSearch(tab.search);
+        }
+
+        Object.assign(tab, createTab('overview'), { id: tab.id });
+    });
+
+    state.bookmarks = state.bookmarks.filter(bookmark => rootOf(bookmark.rootId));
+    renderBookmarks();
 
     refreshSpaces();
     renderAll();
 }
 
+/** Die Übersicht im offenen Tab. Ein angehefteter behält seinen Ordner, dann hat sie einen eigenen. */
 function showOverview() {
     const tab = activeTab();
+    const existing = state.tabs.findIndex(item => item.kind === 'overview');
 
     if (tab?.search) {
         disposeSearch(tab.search);
     }
 
-    if (tab) {
-        Object.assign(tab, createTab('overview'), { id: tab.id });
+    if (tab && !tab.pinned) {
+        Object.assign(tab, createTab('overview'), { id: tab.id, history: tab.history, historyIndex: tab.historyIndex });
         persistTabs();
         renderAll();
+    } else if (existing >= 0) {
+        activate(existing);
     } else {
         addTab(createTab('overview'));
     }
@@ -400,7 +482,7 @@ async function openEntry(entry) {
     } else if (entry.preview && entry.preview !== 'none') {
         preview(entry, false);
     } else {
-        window.location.href = api.downloadUrl(tab.rootId, entry.path);
+        downloadFile(tab.rootId, entry.path);
     }
 }
 
@@ -408,7 +490,9 @@ async function openEntry(entry) {
 function preview(entry, edit) {
     const tab = activeTab();
     const { canDownload, canWrite } = permissions(tab);
-    openPreview(tab.rootId, visibleEntries(tab), entry.path, { canDownload, canWrite, edit, onSaved: reload });
+    const entries = visibleEntries(tab);
+    // Eine eben angelegte versteckte Datei fehlt in der Liste; sonst ginge statt ihrer die erste zum Bearbeiten auf.
+    openPreview(tab.rootId, entries.some(item => item.path === entry.path) ? entries : [entry], entry.path, { canDownload, canWrite, edit, onSaved: contentChanged });
 }
 
 // ---------------------------------------------------------------- Suche
@@ -456,17 +540,17 @@ const searchActions = {
         } else if (!canDownload) {
             flash(t('ErrorAccessDenied'), true);
         } else if (hit.preview && hit.preview !== 'none') {
-            openPreview(rootId, [hit], hit.path, { canDownload, canWrite });
+            openPreview(rootId, [hit], hit.path, { canDownload, canWrite, onSaved: contentChanged });
         } else {
-            window.location.href = api.downloadUrl(rootId, hit.path);
+            downloadFile(rootId, hit.path);
         }
     },
 
     /** Den Ordner des Treffers in einem eigenen Tab zeigen; die Suche bleibt mit ihren Ergebnissen offen. */
     async reveal(rootId, hit) {
-        await openTab(rootId, hit.parentPath || '');
-        selectOnly(hit.path);
-        scrollToEntry(hit.path);
+        const tab = createTab('folder', rootId, hit.parentPath || '');
+        await addTab(tab);
+        showEntry(tab, hit.path);
     }
 };
 
@@ -483,8 +567,8 @@ const filter = el('input', {
     oninput: () => {
         activeTab().filter = filter.value.trim();
         renderListing();
-        renderStatus();
-        renderDetailsPanel();
+        // Was der Filter ausblendet, zählt nicht mehr zur Auswahl.
+        selectionChanged();
     },
     onkeydown: event => {
         if (event.key === 'Enter') {
@@ -522,8 +606,8 @@ function renderPath(tab) {
     crumbs.replaceChildren(...parts.flatMap((part, index) => index === 0 ? [part] : [icon('chevron-right', 'mf-crumbs__sep'), part]));
     crumbs.scrollLeft = crumbs.scrollWidth;
 
-    back.disabled = !isFolderTab(tab) || tab.historyIndex <= 0;
-    forward.disabled = !isFolderTab(tab) || tab.historyIndex >= tab.history.length - 1;
+    back.disabled = !canStep(tab, -1);
+    forward.disabled = !canStep(tab, 1);
     up.disabled = !canGoUp(tab);
     filterBox.hidden = !isFolderTab(tab);
 
@@ -540,6 +624,9 @@ const command = (name, label, onclick, { disabled, danger } = {}) => el('button'
 }, icon(name), el('span', { text: label }));
 
 const commands = el('div', { class: 'mf-bar__commands' });
+
+/** Ein hochgeladener Ordner legt Unterordner an, dafür reicht das Recht zum Hochladen allein nicht. */
+const canUploadFolder = access => !!access.canUpload && !!access.canWrite;
 
 const viewButton = (mode, iconName, label) => el('button', {
     type: 'button', class: 'mat-seg__btn', 'aria-label': label, 'data-tip': label, 'data-tip-place': 'below', dataset: { view: mode },
@@ -593,7 +680,8 @@ function renderBar() {
 
     // Das Menü „Neu“ links gilt für den offenen Ordner.
     document.querySelectorAll('[data-mf-new]').forEach(item => {
-        item.disabled = item.dataset.mfNew.startsWith('upload') ? !access.canUpload : !access.canWrite;
+        const kind = item.dataset.mfNew;
+        item.disabled = kind === 'upload' ? !access.canUpload : kind === 'upload-folder' ? !canUploadFolder(access) : !access.canWrite;
     });
 }
 
@@ -640,7 +728,8 @@ function toggleHidden() {
     state.settings.showHidden = !state.settings.showHidden;
     persistSettings();
     renderListing();
-    renderStatus();
+    selectionChanged();
+    refreshTree();
 }
 
 // ---------------------------------------------------------------- Anzeige: Inhalt
@@ -794,7 +883,11 @@ function applySelection() {
         return;
     }
 
-    page.content.classList.toggle('has-selection', tab.selection.size > 0);
+    const some = selectedEntries(tab).length > 0;
+
+    // Ohne Auswahl endet auch das Auswählen durch Antippen.
+    tab.selecting &&= some;
+    page.content.classList.toggle('has-selection', some);
 
     page.content.querySelectorAll('.mf-row').forEach(row => {
         const selected = tab.selection.has(row.dataset.path);
@@ -813,14 +906,13 @@ function applySelection() {
 
     if (all) {
         all.checked = allSelected();
-        all.indeterminate = !all.checked && tab.selection.size > 0;
+        all.indeterminate = !all.checked && some;
     }
 }
 
 function selectOnly(path) {
     const tab = activeTab();
-    tab.selection = new Set([path]);
-    tab.anchor = path;
+    Object.assign(tab, { selection: new Set([path]), anchor: path, cursor: null, selecting: false });
     selectionChanged();
 }
 
@@ -832,7 +924,14 @@ function toggleSelection(path) {
     }
 
     tab.anchor = path;
+    tab.cursor = null;
     selectionChanged();
+}
+
+/** Ein Kästchen oder langes Drücken: ab jetzt wählt am Handy auch das Antippen aus, bis nichts mehr gewählt ist. */
+function startSelecting(path) {
+    activeTab().selecting = true;
+    toggleSelection(path);
 }
 
 /** Vom Ankerpunkt bis hierher; der Anker bleibt stehen. */
@@ -862,6 +961,7 @@ function allSelected() {
 function toggleSelectAll() {
     const tab = activeTab();
     tab.selection = new Set(allSelected() ? [] : visibleEntries(tab).map(entry => entry.path));
+    tab.selecting = true;
     selectionChanged();
 }
 
@@ -886,14 +986,17 @@ function scrollToEntry(path) {
 
 // ---------------------------------------------------------------- Dateioperationen
 
+// Während ein Dialog offen ist, kann im Tab ein anderer Ordner ankommen. Speicherort und Pfad stehen deshalb vorher fest.
+
 async function newFolder() {
     const tab = activeTab();
+    const { rootId, path } = tab;
     const name = await askName(t('NewFolder'), { value: t('NewFolderName'), icon: 'folder-plus', label: t('Create') });
 
     if (name) {
         try {
-            const entry = await api.createFolder(tab.rootId, tab.path, name);
-            await reloadAndSelect(entry.path);
+            const created = await api.createFolder(rootId, path, name);
+            await reloadAndSelect(tab, rootId, path, created.path);
         } catch (error) {
             fail(error);
         }
@@ -903,6 +1006,7 @@ async function newFolder() {
 /** Legt eine leere Datei an und öffnet sie gleich im Editor, wenn es Text ist. */
 async function newFile() {
     const tab = activeTab();
+    const { rootId, path } = tab;
     const name = await askName(t('NewFile'), {
         value: t('NewFileName'), icon: 'file-plus', label: t('Create'),
         extensions: ['.txt', '.md', '.json', '.xml', '.yml', '.csv', '.log', '.sh']
@@ -913,9 +1017,8 @@ async function newFile() {
     }
 
     try {
-        const created = await api.createFile(tab.rootId, tab.path, name);
-        await reloadAndSelect(created.path);
-        const entry = tab.entries.find(item => item.path === created.path);
+        const created = await api.createFile(rootId, path, name);
+        const entry = await reloadAndSelect(tab, rootId, path, created.path);
 
         if (entry?.preview === 'text' && permissions(tab).canDownload) {
             preview(entry, true);
@@ -927,22 +1030,23 @@ async function newFile() {
 
 async function renameEntry(entry) {
     const tab = activeTab();
+    const { rootId, path } = tab;
     const name = await askName(t('Rename'), { value: entry.name });
 
     if (name && name !== entry.name) {
         try {
-            const renamed = await api.rename(tab.rootId, entry.path, name);
-            await reloadAndSelect(renamed.path);
+            const renamed = await api.rename(rootId, entry.path, name);
+            await reloadAndSelect(tab, rootId, path, renamed.path);
         } catch (error) {
             fail(error);
         }
     }
 }
 
-/** Startet einen Job und zeigt seinen Fortschritt. */
-async function run(start) {
+/** Startet einen Job und zeigt seinen Fortschritt; `done` läuft, wenn er zu Ende ist. */
+async function run(start, done) {
     try {
-        trackJob(await start());
+        trackJob(await start(), done);
         return true;
     } catch (error) {
         fail(error);
@@ -951,14 +1055,16 @@ async function run(start) {
 }
 
 const paths = entries => entries.map(entry => entry.path);
+const parentOf = path => path.split('/').slice(0, -1).join('/');
 
 async function deleteSelected() {
     const tab = activeTab();
+    const { rootId } = tab;
     const entries = selectedEntries(tab);
     const question = entries.length === 1 ? t('DeleteQuestionOne', entries[0]?.name) : t('DeleteQuestionMany', entries.length);
 
     if (entries.length > 0 && permissions(tab).canDelete && await askConfirm(t('Delete'), question, t('Delete'), true)) {
-        await run(() => api.remove(tab.rootId, paths(entries)));
+        await run(() => api.remove(rootId, paths(entries)));
     }
 }
 
@@ -986,7 +1092,18 @@ async function paste() {
         return;
     }
 
-    if (await run(() => api.transfer(clipboard.rootId, clipboard.paths, tab.rootId, tab.path, clipboard.move, false)) && clipboard.move) {
+    // In denselben Ordner verschoben, bekäme jeder Eintrag nur einen neuen Namen: dann ist das Ausschneiden zurückgenommen.
+    if (clipboard.move && clipboard.rootId === tab.rootId && clipboard.paths.every(path => parentOf(path) === tab.path)) {
+        state.clipboard = null;
+        renderListing();
+        renderBar();
+        return;
+    }
+
+    // Der Ordner, aus dem verschoben wird, ist meist nicht mehr offen: im Baum links muss er trotzdem stimmen.
+    const refreshSource = () => clipboard.move && refreshBranch(clipboard.rootId, parentOf(clipboard.paths[0]));
+
+    if (await run(() => api.transfer(clipboard.rootId, clipboard.paths, tab.rootId, tab.path, clipboard.move, false), refreshSource) && clipboard.move) {
         state.clipboard = null;
         renderBar();
     }
@@ -994,12 +1111,13 @@ async function paste() {
 
 async function compressSelected() {
     const tab = activeTab();
+    const { rootId, path } = tab;
     const entries = selectedEntries(tab);
     const suggestion = entries.length === 1 ? entries[0].name.replace(/(?<=.)\.[^.]+$/, '') : tabTitle(tab);
     const name = await askName(t('Compress'), { value: `${suggestion}.zip`, icon: 'file-archive', label: t('CompressShort') });
 
     if (name) {
-        await run(() => api.compress(tab.rootId, paths(entries), tab.path, name));
+        await run(() => api.compress(rootId, paths(entries), path, name));
     }
 }
 
@@ -1010,18 +1128,20 @@ function downloadSelected() {
     const tab = activeTab();
     const entries = selectedEntries(tab);
 
-    window.location.href = entries.length === 1 && !entries[0].isDirectory
-        ? api.downloadUrl(tab.rootId, entries[0].path)
-        : api.zipUrl(tab.rootId, paths(entries));
+    if (entries.length === 1 && !entries[0].isDirectory) {
+        downloadFile(tab.rootId, entries[0].path);
+    } else if (entries.length > 0) {
+        downloadZip(tab.rootId, paths(entries));
+    }
 }
 
 function chooseUpload(folder) {
-    const tab = activeTab();
+    const { rootId, path } = activeTab();
     const input = el('input', { type: 'file', multiple: true, webkitdirectory: folder });
 
     input.addEventListener('change', () => {
         const { files, folders } = fromInput(input.files);
-        uploadFiles(files, folders, tab.rootId, tab.path);
+        uploadFiles(files, folders, rootId, path);
     });
 
     input.click();
@@ -1053,7 +1173,7 @@ document.addEventListener('click', event => {
 function entryMenu(entry) {
     const tab = activeTab();
     const access = permissions(tab);
-    const several = tab.selection.size > 1;
+    const several = selectedEntries(tab).length > 1;
     const canPreview = !entry.isDirectory && entry.preview && entry.preview !== 'none';
 
     return [
@@ -1075,6 +1195,8 @@ function entryMenu(entry) {
         !several && !entry.isDirectory && /\.zip$/i.test(entry.name) ? { label: t('Extract'), icon: 'archive', disabled: !access.canWrite, action: () => extractEntry(entry) } : null,
         !several && entry.isDirectory ? { label: t('AddBookmark'), icon: 'star', action: () => addBookmark(tab.rootId, entry.path, entry.name) } : null,
         several ? null : { label: t('CopyPath'), icon: 'clipboard', action: () => copyPath(entry) },
+        // Am Handy weicht der Knopf dafür den Befehlen der Auswahl.
+        detailsVisible() ? null : { label: t('Details'), icon: 'panel-right', action: toggleDetails },
         several ? null : { label: t('Properties'), icon: 'info', action: () => showProperties(tab, entry) },
         '-',
         { label: t('Delete'), icon: 'trash', danger: true, keys: t('Keys.Delete'), disabled: !access.canDelete, action: deleteSelected }
@@ -1087,7 +1209,7 @@ function folderMenu() {
 
     return [
         { label: t('UploadFiles'), icon: 'upload', disabled: !access.canUpload, action: () => chooseUpload(false) },
-        { label: t('UploadFolder'), icon: 'folder-upload', disabled: !access.canUpload, action: () => chooseUpload(true) },
+        { label: t('UploadFolder'), icon: 'folder-upload', disabled: !canUploadFolder(access), action: () => chooseUpload(true) },
         { label: t('NewFolder'), icon: 'folder-plus', disabled: !access.canWrite, action: newFolder },
         { label: t('NewFile'), icon: 'file-plus', disabled: !access.canWrite, action: newFile },
         '-',
@@ -1124,7 +1246,13 @@ page.content?.addEventListener('pointerdown', event => {
         pressTimer = setTimeout(() => {
             pressed = true;
             navigator.vibrate?.(10);
-            toggleSelection(row.dataset.path);
+
+            // Was vom Anlegen oder Umbenennen noch gewählt ist, zählt nicht mit.
+            if (!activeTab().selecting) {
+                activeTab().selection.clear();
+            }
+
+            startSelecting(row.dataset.path);
         }, 450);
     }
 });
@@ -1135,17 +1263,30 @@ page.content?.addEventListener('pointerdown', event => {
     }
 }, { passive: true }));
 
+// Woher das Kontextmenü kommt, sieht man seinem Ereignis nicht in jedem Browser an.
+document.addEventListener('keydown', () => { pointer = 'keyboard'; }, true);
+
+/** Liegt der Zeiger auf der Bildlaufleiste? Sie gehört zum Inhalt und meldet sich wie eine freie Stelle. */
+function onScrollbar(event) {
+    const { left, top } = page.content.getBoundingClientRect();
+    return event.target === page.content
+        && (event.clientX - left >= page.content.clientWidth || event.clientY - top >= page.content.clientHeight);
+}
+
 page.content?.addEventListener('mousedown', event => {
     // Kopfzeile, Kästchen und Knöpfe behandeln ihren Klick selbst.
-    if (pointer === 'touch' || !hasListing() || event.target.closest('thead, label, button, a')) {
+    if (pointer === 'touch' || !hasListing() || event.target.closest('thead, label, button, a') || onScrollbar(event)) {
         return;
     }
 
     const row = event.target.closest('.mf-row');
+    // Auf dem Mac ist Strg+Klick der Rechtsklick; dazunehmen geht dort mit ⌘.
+    const left = event.button === 0 && !(isMac && event.ctrlKey);
+    const add = isMac ? event.metaKey : event.ctrlKey;
 
     if (!row) {
-        if (event.button === 0) {
-            if (!event.ctrlKey && !event.metaKey && !event.shiftKey) {
+        if (left) {
+            if (!add && !event.shiftKey) {
                 clearSelection();
             }
 
@@ -1157,11 +1298,11 @@ page.content?.addEventListener('mousedown', event => {
 
     const { path } = row.dataset;
 
-    if (event.button === 0 && event.shiftKey) {
+    if (left && event.shiftKey) {
         event.preventDefault();
         page.content.focus({ preventScroll: true });
         selectRange(path);
-    } else if (event.button === 0 && (event.ctrlKey || event.metaKey)) {
+    } else if (left && add) {
         toggleSelection(path);
     } else if (event.button !== 1 && !activeTab().selection.has(path)) {
         selectOnly(path);
@@ -1191,7 +1332,7 @@ page.content?.addEventListener('click', event => {
     }
 
     if (pointer === 'touch') {
-        if (activeTab().selection.size > 0) {
+        if (activeTab().selecting) {
             toggleSelection(entry.path);
         } else {
             openEntry(entry);
@@ -1205,7 +1346,7 @@ page.content?.addEventListener('change', event => {
     if (event.target.matches('[data-select-all]')) {
         toggleSelectAll();
     } else if (event.target.matches('.mf-check input')) {
-        toggleSelection(event.target.closest('.mf-row').dataset.path);
+        startSelecting(event.target.closest('.mf-row').dataset.path);
     }
 });
 
@@ -1233,15 +1374,28 @@ page.content?.addEventListener('contextmenu', event => {
         return;
     }
 
-    const row = event.target.closest('.mf-row');
+    // Die Menütaste meldet sich bei der Liste oder irgendwo in ihrer Mitte: gemeint ist die gewählte Zeile.
+    // Der Fokus kann noch im Kästchen einer anderen stehen, er zählt nur ohne Auswahl.
+    const byKey = pointer === 'keyboard' && event.button !== 2;
+    const row = byKey ? selectedRow() ?? document.activeElement.closest('.mf-row') : event.target.closest('.mf-row');
     const entry = row && activeTab().entries.find(item => item.path === row.dataset.path);
 
     if (entry && !activeTab().selection.has(entry.path)) {
         selectOnly(entry.path);
     }
 
-    openMenu(event.clientX, event.clientY, entry ? entryMenu(entry) : folderMenu());
+    if (entry && byKey) {
+        openMenuAt(row.querySelector('.mf-name') ?? row, entryMenu(entry));
+    } else {
+        openMenu(event.clientX, event.clientY, entry ? entryMenu(entry) : folderMenu());
+    }
 });
+
+/** Die Zeile, bei der die Auswahl steht; sonst die erste gewählte, die gezeichnet ist. */
+function selectedRow() {
+    const row = rowOf(activeTab().anchor ?? '');
+    return row?.classList.contains('is-selected') ? row : page.content.querySelector('.mf-row.is-selected');
+}
 
 /** Rahmenauswahl mit gedrückter Maustaste; mit Strg oder Umschalt kommt sie zur Auswahl dazu. */
 function startRubberBand(start) {
@@ -1348,13 +1502,24 @@ document.addEventListener('drop', async event => {
 
     const tab = activeTab();
     const { rootId, path } = tab;
+    const access = permissions(tab);
 
-    if (!permissions(tab).canUpload) {
+    if (!access.canUpload) {
         flash(t('ErrorAccessDenied'), true);
         return;
     }
 
-    const { files, folders } = await fromDrop(event.dataTransfer);
+    const { files, folders, failed } = await fromDrop(event.dataTransfer);
+
+    if (folders.length > 0 && !canUploadFolder(access)) {
+        flash(t('ErrorAccessDenied'), true);
+        return;
+    }
+
+    if (failed > 0) {
+        flash(t('DropUnreadable', failed), true);
+    }
+
     uploadFiles(files, folders, rootId, path);
 });
 
@@ -1383,11 +1548,15 @@ function moveSelection(step, extend) {
     if (extend && tab.anchor) {
         selectRange(path);
     } else {
-        tab.cursor = null;
         selectOnly(path);
     }
 
     scrollToEntry(path);
+
+    // Ohne den Fokus in der Liste landete die Menütaste beim Browser.
+    if (document.activeElement === document.body) {
+        page.content.focus({ preventScroll: true });
+    }
 }
 
 document.addEventListener('keydown', event => {
@@ -1503,7 +1672,30 @@ document.querySelector('[data-mf-shortcuts]')?.addEventListener('click', showSho
 
 // ---------------------------------------------------------------- Start
 
+/** Breite und Zustand des Menüs aus dem Konto - nur als Anfang, solange dieser Browser nichts Eigenes gemerkt hat. */
+function startNav(standardWidth) {
+    const { sidebarWidth, showSidebar } = state.settings;
+
+    try {
+        if (localStorage.getItem('matfile-nav-w') === null && sidebarWidth !== standardWidth) {
+            const width = Math.min(480, Math.max(220, sidebarWidth));
+            document.documentElement.style.setProperty('--mat-nav-w', `${width}px`);
+            localStorage.setItem('matfile-nav-w', width);
+        }
+
+        if (localStorage.getItem('mat-nav:matfile') === null && !showSidebar) {
+            window.MatUi.nav.fold(true);
+        }
+    } catch { /* privates Fenster */ }
+
+    document.documentElement.addEventListener('mat:nav-fold', event => {
+        state.settings.showSidebar = !event.detail.folded;
+        persistSettings();
+    });
+}
+
 async function init() {
+    const standardWidth = state.settings.sidebarWidth;
     let savedTabs;
 
     try {
@@ -1515,6 +1707,7 @@ async function init() {
         return;
     }
 
+    startNav(standardWidth);
     initSidebar({ open, openTab, showOverview, reloadRoots });
     renderRoots();
     renderBookmarks();
@@ -1539,11 +1732,7 @@ async function init() {
         state.tabs.push(state.roots.length === 1 ? createTab('folder', state.roots[0].id) : createTab('overview'));
     }
 
-    onTransfersFinished(() => {
-        if (isFolderTab(activeTab())) {
-            reload();
-        }
-    });
+    onTransfersFinished(contentChanged);
 
     onWidthChange(() => {
         setOverlay(false);

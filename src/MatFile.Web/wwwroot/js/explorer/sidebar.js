@@ -13,6 +13,8 @@ let actions = null;
 
 const nodeId = (rootId, path) => `${rootId}:${path || ''}`;
 
+const itemOf = id => tree.querySelector(`[data-tree-id="${CSS.escape(id)}"]`);
+
 /** "7:Fotos/2026" zurück in Speicherort und Pfad. */
 function parseNode(item) {
     const id = item.dataset.treeId;
@@ -141,24 +143,87 @@ export function renderRoots() {
     highlight();
 }
 
+/** Die Unterordner einer Antwort, so wie der Baum sie zeigt. */
+const foldersIn = entries => entries
+    .filter(entry => entry.isDirectory && (state.settings.showHidden || !entry.isHidden))
+    .sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' }));
+
+const folderNode = (rootId, entry) => node(rootId, entry.path, entry.name,
+    el('span', { class: 'mat-tree__icon mat-tree__icon--folder' }, icon('folder'), icon('folder-open')));
+
 async function loadChildren(item) {
     const { rootId, path } = parseNode(item);
+    // Während des Wartens kann der Baum neu gezeichnet worden sein: es zählt die Zeile, die dann dasteht.
+    const answer = html => {
+        const current = itemOf(nodeId(rootId, path));
+
+        if (current) {
+            window.MatUi.tree.setChildren(current, html);
+        }
+    };
 
     try {
         const data = await api.list(rootId, path);
-        const folders = data.entries
-            .filter(entry => entry.isDirectory && (state.settings.showHidden || !entry.isHidden))
-            .sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' }));
-
-        const children = folders.map(entry => node(rootId, entry.path, entry.name,
-            el('span', { class: 'mat-tree__icon mat-tree__icon--folder' }, icon('folder'), icon('folder-open'))));
-
-        window.MatUi.tree.setChildren(item, children.map(child => child.outerHTML).join(''));
+        answer(foldersIn(data.entries).map(entry => folderNode(rootId, entry).outerHTML).join(''));
         highlight();
     } catch (error) {
-        window.MatUi.tree.setChildren(item, null);
+        answer(null);
         flash(errorText(error.code), true);
     }
+}
+
+/**
+ * Ein Ordner wurde neu gelesen: sind seine Unterordner im Baum schon geladen, zieht der Baum nach.
+ * MatUi lädt eine Zeile von sich aus nur einmal. Was schon dastand, bleibt samt seinen aufgeklappten Ordnern.
+ */
+export function refreshFolder(rootId, path, entries) {
+    const item = itemOf(nodeId(rootId, path));
+
+    if (!item || item.hasAttribute('data-lazy')) {
+        return;
+    }
+
+    const known = new Map([...item.querySelectorAll(':scope > .mat-tree__group > .mat-tree__item')].map(child => [child.dataset.treeId, child]));
+    const wanted = foldersIn(entries).map(entry => [nodeId(rootId, entry.path), entry]);
+
+    if (wanted.map(([id]) => id).join('\n') === [...known.keys()].join('\n')) {
+        return;
+    }
+
+    const focused = document.activeElement?.closest('.mat-tree__item');
+    const focusedId = focused && focused !== item && item.contains(focused) ? focused.dataset.treeId : null;
+
+    // Bisher ohne Unterordner: der Pfeil fehlt und kommt zurück.
+    if (wanted.length > 0 && !item.hasAttribute('aria-expanded')) {
+        item.setAttribute('aria-expanded', 'false');
+    }
+
+    window.MatUi.tree.setChildren(item, wanted.map(([id, entry]) => (known.get(id) ?? folderNode(rootId, entry)).outerHTML).join(''));
+
+    if (focusedId) {
+        (itemOf(focusedId) ?? item).focus({ preventScroll: true });
+    }
+
+    highlight();
+}
+
+/** Einen Zweig neu lesen, sofern der Baum ihn schon geladen hat. */
+export function refreshBranch(rootId, path) {
+    const item = itemOf(nodeId(rootId, path));
+
+    if (item && !item.hasAttribute('data-lazy')) {
+        api.list(rootId, path)
+            .then(data => refreshFolder(rootId, path, data.entries))
+            .catch(() => { /* Dann bleibt der Zweig, wie er ist. */ });
+    }
+}
+
+/** Versteckte Ordner kommen oder gehen: alles, was im Baum schon geladen ist, neu lesen. */
+export function refreshTree() {
+    tree.querySelectorAll('.mat-tree__item:not([data-lazy])').forEach(item => {
+        const { rootId, path } = parseNode(item);
+        refreshBranch(rootId, path);
+    });
 }
 
 /** Fragt jeden Speicherort, ob er erreichbar ist; ein fehlender lokaler Ordner zählt genauso. */
@@ -258,7 +323,7 @@ export function highlight() {
         const segments = folder.path ? folder.path.split('/') : [];
 
         for (let length = segments.length; length >= 0; length--) {
-            const item = tree.querySelector(`[data-tree-id="${CSS.escape(nodeId(folder.rootId, segments.slice(0, length).join('/')))}"]`);
+            const item = itemOf(nodeId(folder.rootId, segments.slice(0, length).join('/')));
 
             if (item && isShown(item)) {
                 if (length === segments.length) {
@@ -281,4 +346,12 @@ export function highlight() {
 
 const isShown = item => !item.parentElement.closest('.mat-tree__item[aria-expanded="false"]');
 
-tree.addEventListener('mat:tree-toggle', () => highlight());
+tree.addEventListener('mat:tree-toggle', event => {
+    highlight();
+
+    // Seit dem ersten Aufklappen kann sich der Ordner geändert haben, ohne dass er offen war.
+    if (event.detail.open) {
+        const { rootId, path } = parseNode(event.detail.item);
+        refreshBranch(rootId, path);
+    }
+});

@@ -4,15 +4,17 @@ import { api, formatSize, errorText } from './api.js';
 import { t, el, icon, iconButton, flash, askConfirm } from '../ui.js';
 import { fileIcon } from './files.js';
 import { createEditor } from './editor.js';
+import { downloadFile } from './download.js';
 
 let context = null;
 let origin = null;
 
-/** Zustand der geöffneten Textdatei. */
-const text = { editor: null, loaded: '', modified: null, editable: false, editing: false, dirty: false };
+/** Zustand der geöffneten Textdatei. `loaded` ist der Text im Eingabefeld, `raw` derselbe mit den Zeilenenden der Datei. */
+const text = { editor: null, loaded: '', raw: '', lineEnd: '\n', modified: null, editable: false, editing: false, dirty: false };
 
+// Auf kleinen Schirmen steht nur das Icon da; der Name kommt dann aus dem Attribut.
 const labelButton = (name, label, kind, onclick) => el('button', {
-    type: 'button', class: `mat-btn mat-btn--${kind} mat-btn--sm`, onclick
+    type: 'button', class: `mat-btn mat-btn--${kind} mat-btn--sm`, 'aria-label': label, title: label, onclick
 }, icon(name), el('span', { text: label }));
 
 const symbol = el('span', { class: 'mf-preview__icon' });
@@ -22,9 +24,7 @@ const saveButton = labelButton('save', t('Save'), 'primary', () => save());
 const revertButton = labelButton('undo', t('Revert'), 'ghost', () => revert());
 const editButton = labelButton('edit', t('Edit'), 'ghost', () => startEditing());
 
-const downloadButton = iconButton('download', t('Download'), () => {
-    window.location.href = api.downloadUrl(context.rootId, current().path);
-}, { 'data-tip-align': 'end' });
+const downloadButton = iconButton('download', t('Download'), () => downloadFile(context.rootId, current().path), { 'data-tip-align': 'end' });
 
 const closeButton = iconButton('x', t('Close'), () => close(), { 'data-tip-align': 'end' });
 const stage = el('div', { class: 'mf-preview__stage' });
@@ -75,7 +75,7 @@ async function close() {
 }
 
 function resetText() {
-    Object.assign(text, { loaded: '', modified: null, editable: false, editing: false, dirty: false });
+    Object.assign(text, { loaded: '', raw: '', lineEnd: '\n', modified: null, editable: false, editing: false, dirty: false });
 }
 
 async function step(direction) {
@@ -126,6 +126,17 @@ async function render() {
     }
 }
 
+/** Das häufigste Zeilenende eines Textes. */
+function lineEndOf(content) {
+    const counts = { '\n': 0, '\r\n': 0, '\r': 0 };
+
+    for (const [end] of content.matchAll(/\r\n|\r|\n/g)) {
+        counts[end]++;
+    }
+
+    return Object.keys(counts).reduce((best, end) => counts[end] > counts[best] ? end : best);
+}
+
 async function renderText(entry) {
     stage.replaceChildren(message('clock', t('Loading')));
 
@@ -146,7 +157,8 @@ async function renderText(entry) {
         return;
     }
 
-    text.loaded = result.content;
+    text.raw = result.content;
+    text.lineEnd = lineEndOf(result.content);
     text.modified = result.modified;
     text.editable = !!result.editable && context.canWrite;
 
@@ -163,13 +175,18 @@ async function renderText(entry) {
     });
 
     text.editor.setValue(result.content, entry.name);
+    // Das Eingabefeld macht aus jedem Zeilenende \n; verglichen wird mit dem, was darin steht.
+    text.loaded = text.editor.getValue();
     text.editor.setReadOnly(true);
     text.editor.input.setAttribute('aria-label', entry.name);
+
+    const note = content => el('p', { class: 'mf-preview__note', text: content });
 
     // Auf breiten Schirmen bleibt der Text in lesbarer Breite stehen.
     stage.replaceChildren(el('div', { class: 'mf-preview__sheet' },
         text.editor.element,
-        result.truncated ? el('p', { class: 'mf-preview__note', text: `${t('Truncated')} · ${formatSize(result.size)}` }) : null));
+        result.truncated ? note(`${t('Truncated')} · ${formatSize(result.size)}`) : null,
+        result.encoding === 'other' ? note(t('EncodingReadOnly')) : null));
 
     updateBar();
 
@@ -201,12 +218,15 @@ function save() {
 async function store() {
     const entry = current();
     const content = text.editor.getValue();
+    // Unverändert geht die Datei genau so zurück, wie sie kam; sonst bekommt jede Zeile wieder das Ende, das die Datei hatte.
+    const raw = content === text.loaded ? text.raw : content.replaceAll('\n', text.lineEnd);
     saveButton.disabled = true;
 
     try {
-        const result = await api.saveText(context.rootId, entry.path, content, text.modified);
+        const result = await api.saveText(context.rootId, entry.path, raw, text.modified);
 
         text.loaded = content;
+        text.raw = raw;
         text.modified = result.modified;
         text.dirty = text.editor.getValue() !== content;
         entry.size = result.size;

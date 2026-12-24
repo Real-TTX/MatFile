@@ -11,6 +11,8 @@ public sealed class EditModel(UserService users, MatFileConfigStore config, IStr
 {
     private const string ListUrl = "/Admin/Users";
 
+    private Permission _limit;
+
     [BindProperty(SupportsGet = true)] public long? Id { get; set; }
 
     [BindProperty] public string? Username { get; set; }
@@ -36,6 +38,12 @@ public sealed class EditModel(UserService users, MatFileConfigStore config, IStr
     public bool IsNew => Id is null;
 
     public bool IsSelf => Id == User.GetUserId();
+
+    /// <summary>Das Konto darf mehr als der, der es ansieht: die Seite zeigt es nur.</summary>
+    public bool ReadOnly { get; private set; }
+
+    /// <summary>Darf die Rolle hier vergeben werden? Geprüft wird es beim Speichern in <see cref="UserService"/>.</summary>
+    public bool CanGrant(Role role) => UserService.IsWithin(role.Permissions, _limit);
 
     public int MinPasswordLength => config.Settings.MinPasswordLength;
 
@@ -73,7 +81,7 @@ public sealed class EditModel(UserService users, MatFileConfigStore config, IStr
 
         if (!ModelState.IsValid)
         {
-            return Page();
+            return PageWithErrors(Password);
         }
 
         var result = await users.SaveAsync(
@@ -81,8 +89,8 @@ public sealed class EditModel(UserService users, MatFileConfigStore config, IStr
 
         if (!result.Success)
         {
-            AddError(null, result.Error);
-            return Page();
+            AddError(result.Field, result.Error);
+            return PageWithErrors(Password);
         }
 
         Flash(T("Common.Saved"));
@@ -104,7 +112,7 @@ public sealed class EditModel(UserService users, MatFileConfigStore config, IStr
 
     public async Task<IActionResult> OnPostUnlockAsync()
     {
-        var result = Id is { } id ? await users.UnlockAsync(id) : new SaveResult(false, T("Common.NotFound"));
+        var result = Id is { } id ? await users.UnlockAsync(id, User.GetUserId() ?? 0) : new SaveResult(false, T("Common.NotFound"));
         if (result.Success)
         {
             Flash(T("User.Unlocked"));
@@ -120,6 +128,7 @@ public sealed class EditModel(UserService users, MatFileConfigStore config, IStr
     private async Task<bool> PrepareAsync(bool fill)
     {
         Roles = await users.GetAllRolesAsync();
+        _limit = await users.GetLimitAsync(User.GetUserId() ?? 0);
         Heading = T("User.New.Title");
 
         if (Id is not { } id)
@@ -134,6 +143,7 @@ public sealed class EditModel(UserService users, MatFileConfigStore config, IStr
 
         Heading = user.DisplayName;
         IsLocked = user.LockoutUntil > DateTime.UtcNow;
+        ReadOnly = !await users.CanManageAsync(id, _limit);
 
         if (fill)
         {

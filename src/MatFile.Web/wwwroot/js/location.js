@@ -37,7 +37,8 @@ testButton.addEventListener('click', async () => {
 
     try {
         const result = await api.testRoot(values());
-        flash(result.ok ? t('TestOk') : errorText(result.error, t('ErrorConnectionFailed')), !result.ok);
+        // Der Server nennt den Grund schon als fertigen Satz.
+        flash(result.ok ? t('TestOk') : (result.error || t('ErrorConnectionFailed')), !result.ok);
     } catch (error) {
         flash(errorText(error.code, t('ErrorConnectionFailed')), true);
     } finally {

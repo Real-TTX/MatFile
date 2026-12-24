@@ -40,11 +40,22 @@ export function createTab(kind, rootId, path, pinned) {
         permissions: null,
         selection: new Set(),
         anchor: null,
+        // Bis hierher reicht eine mit Umschalt erweiterte Auswahl.
+        cursor: null,
+        // Am Handy: Antippen wählt aus, statt zu öffnen.
+        selecting: false,
         filter: '',
+        scroll: 0,
         history: [],
         historyIndex: -1,
+        // Nummer der letzten Anfrage; eine Antwort mit einer älteren gilt nicht mehr.
+        request: 0,
         loaded: false,
         loading: false,
+        // Lädt einen anderen Ordner als den, der gerade dasteht.
+        leaving: false,
+        // Seit dem letzten Laden hat sich auf den Speicherorten etwas geändert.
+        stale: false,
         error: null
     };
 }
@@ -73,14 +84,19 @@ export const fullPath = (rootId, path) => `${rootName(rootId)}/${path || ''}`.re
 
 const collator = new Intl.Collator(document.documentElement.lang || undefined, { numeric: true, sensitivity: 'base' });
 
+/** Prüft je Eintrag, ob ihn der Filter und die Einstellung für versteckte Dateien zeigen. */
+function visibleIn(tab) {
+    const needle = tab.filter.toLowerCase();
+    return entry => (state.settings.showHidden || !entry.isHidden) && (!needle || entry.name.toLowerCase().includes(needle));
+}
+
 /** Die Einträge des Tabs, wie sie zu sehen sind: gefiltert und sortiert, Ordner zuerst. */
 export function visibleEntries(tab) {
-    const needle = tab.filter.toLowerCase();
     const direction = state.settings.sortDir === 'desc' ? -1 : 1;
     const key = state.settings.sortKey;
 
     return tab.entries
-        .filter(entry => (state.settings.showHidden || !entry.isHidden) && (!needle || entry.name.toLowerCase().includes(needle)))
+        .filter(visibleIn(tab))
         .sort((a, b) => {
             if (a.isDirectory !== b.isDirectory) {
                 return a.isDirectory ? -1 : 1;
@@ -95,6 +111,12 @@ export function visibleEntries(tab) {
         });
 }
 
+/** Die gewählten Einträge, die man auch sieht: was gerade ausgeblendet ist, soll niemand mitlöschen. */
 export function selectedEntries(tab = activeTab()) {
-    return isFolderTab(tab) ? tab.entries.filter(entry => tab.selection.has(entry.path)) : [];
+    if (!isFolderTab(tab)) {
+        return [];
+    }
+
+    const isVisible = visibleIn(tab);
+    return tab.entries.filter(entry => tab.selection.has(entry.path) && isVisible(entry));
 }

@@ -119,6 +119,7 @@
   <data name="Common.All"><value>Alle</value></data>
   <data name="Common.Never"><value>nie</value></data>
   <data name="Common.NotFound"><value>Der Datensatz wurde nicht gefunden.</value></data>
+  <data name="Common.PasswordAgain"><value>Bitte das Kennwort noch einmal eingeben.</value></data>
 
   <data name="Admin.Title"><value>Verwaltung</value></data>
   <data name="Admin.Users"><value>Benutzer</value></data>
@@ -155,6 +156,8 @@
   <data name="User.Error.SelfDelete"><value>Das eigene Konto kann nicht gelöscht werden.</value></data>
   <data name="User.Error.SelfDeactivate"><value>Das eigene Konto kann nicht deaktiviert werden.</value></data>
   <data name="User.Error.LastAdministrator"><value>Der letzte aktive Administrator muss seine Rechte behalten.</value></data>
+  <data name="User.Error.MoreRights"><value>Dieses Konto darf mehr als du. Ändern kann es nur, wer Rollen verwaltet.</value></data>
+  <data name="User.Error.RoleMoreRights"><value>Du kannst nur Rollen vergeben, deren Rechte du selbst hast.</value></data>
 
   <data name="Role.Name"><value>Name</value></data>
   <data name="Role.Description"><value>Beschreibung</value></data>
@@ -213,6 +216,7 @@
 
   <data name="Root.ClearPassword"><value>Gespeichertes Kennwort entfernen</value></data>
   <data name="Root.Error.HostRequired"><value>Bitte einen Server oder eine Adresse angeben.</value></data>
+  <data name="Root.Error.PasswordForTarget"><value>Server oder Benutzer haben sich geändert. Bitte das Kennwort noch einmal eingeben.</value></data>
   <data name="Root.Error.NotReachable"><value>Die Verbindung konnte nicht hergestellt werden.</value></data>
 
   <data name="Access.CanRead"><value>Lesen</value></data>
@@ -291,6 +295,9 @@
   <data name="Explorer.AddBookmark"><value>Zu Favoriten hinzufügen</value></data>
   <data name="Explorer.RemoveBookmark"><value>Favorit entfernen</value></data>
   <data name="Explorer.Download"><value>Herunterladen</value></data>
+  <data name="Explorer.DownloadFailed"><value>Das Herunterladen ist fehlgeschlagen. Bitte den Ordner aktualisieren und noch einmal versuchen.</value></data>
+  <data name="Explorer.DropUnreadable"><value>Nicht lesbar und deshalb übersprungen: {0}</value></data>
+  <data name="Explorer.EncodingReadOnly"><value>Kein UTF-8: Die Datei lässt sich hier nur ansehen, nicht bearbeiten.</value></data>
   <data name="Explorer.Open"><value>Öffnen</value></data>
   <data name="Explorer.CopyPath"><value>Pfad kopieren</value></data>
   <data name="Explorer.Copied"><value>Pfad kopiert</value></data>

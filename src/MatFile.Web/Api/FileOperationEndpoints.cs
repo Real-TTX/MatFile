@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.IO.Compression;
 using System.Security.Claims;
 using MatFile.Web.Data;
@@ -5,6 +6,7 @@ using MatFile.Web.Security;
 using MatFile.Web.Services;
 using MatFile.Web.Storage;
 using Microsoft.AspNetCore.Http.Features;
+using Microsoft.Extensions.Primitives;
 using Microsoft.Net.Http.Headers;
 
 namespace MatFile.Web.Api;
@@ -127,55 +129,51 @@ public static class FileOperationEndpoints
 
         // ---------------------------------------------------------------- ZIP-Download
 
-        group.MapGet("/zip", async (
+        group.MapGet("/zip", (
             long rootId,
+            HttpContext http,
+            StorageRootService roots,
+            ClaimsPrincipal user,
+            CancellationToken cancellationToken)
+            => WriteZipAsync(http, rootId, http.Request.Query["path"], roots, user, cancellationToken));
+
+        // Eine große Auswahl passt in keine Adresse: dasselbe als abgeschicktes Formular.
+        group.MapPost("/zip", async (
             HttpContext http,
             StorageRootService roots,
             ClaimsPrincipal user,
             CancellationToken cancellationToken) =>
         {
-            var paths = http.Request.Query["path"].Where(p => !string.IsNullOrEmpty(p)).Select(p => p!).ToArray();
-
-            var opened = await roots.OpenAsync(user, rootId);
-            if (opened is not { } access)
+            if (!http.Request.HasFormContentType)
             {
-                http.Response.StatusCode = StatusCodes.Status404NotFound;
+                http.Response.StatusCode = StatusCodes.Status400BadRequest;
                 return;
             }
 
-            if (!access.Permissions.CanDownload || paths.Length == 0)
+            if (http.Features.Get<IHttpMaxRequestBodySizeFeature>() is { IsReadOnly: false } bodySize)
             {
-                http.Response.StatusCode = StatusCodes.Status403Forbidden;
+                bodySize.MaxRequestBodySize = MaxZipFormBytes;
+            }
+
+            IFormCollection form;
+            try
+            {
+                form = await http.Request.ReadFormAsync(ZipForm, cancellationToken);
+            }
+            catch (InvalidDataException)
+            {
+                // Mehr Einträge, als das Formular haben darf.
+                http.Response.StatusCode = StatusCodes.Status413PayloadTooLarge;
                 return;
             }
 
-            var fileName = paths.Length == 1
-                ? Path.GetFileNameWithoutExtension(paths[0].TrimEnd('/').Split('/').Last()) + ".zip"
-                : access.Root.Name + ".zip";
-
-            http.Response.ContentType = "application/zip";
-            http.Response.Headers[HeaderNames.ContentDisposition] =
-                new ContentDispositionHeaderValue("attachment") { FileNameStar = fileName }.ToString();
-
-            // ZipArchive schreibt synchron in den Zielstrom - für diese Antwort erlauben wir das.
-            var bodyControl = http.Features.Get<IHttpBodyControlFeature>();
-            if (bodyControl is not null)
+            if (!long.TryParse(form["rootId"], NumberStyles.None, CultureInfo.InvariantCulture, out var rootId))
             {
-                bodyControl.AllowSynchronousIO = true;
+                http.Response.StatusCode = StatusCodes.Status400BadRequest;
+                return;
             }
 
-            using var archive = new ZipArchive(http.Response.Body, ZipArchiveMode.Create, leaveOpen: true);
-
-            foreach (var path in paths)
-            {
-                var entry = await access.Provider.GetAsync(path, cancellationToken);
-                if (entry is null)
-                {
-                    continue;
-                }
-
-                await AddToArchiveAsync(archive, access.Provider, entry, entry.Name, cancellationToken);
-            }
+            await WriteZipAsync(http, rootId, form["path"], roots, user, cancellationToken);
         });
 
         // ---------------------------------------------------------------- Upload
@@ -286,6 +284,59 @@ public static class FileOperationEndpoints
         });
 
         return app;
+    }
+
+    /// <summary>Die Grenzen des Formulars für den ZIP-Download; ohne sie hört ASP.NET bei 1024 Werten und 30 MB auf.</summary>
+    private static readonly FormOptions ZipForm = new() { ValueCountLimit = 200_000 };
+
+    private const long MaxZipFormBytes = 128 * 1024 * 1024;
+
+    /// <summary>Schickt die gewählten Einträge eines Speicherorts als ZIP, das beim Senden entsteht.</summary>
+    private static async Task WriteZipAsync(
+        HttpContext http, long rootId, StringValues selected, StorageRootService roots, ClaimsPrincipal user, CancellationToken cancellationToken)
+    {
+        var paths = selected.Where(p => !string.IsNullOrEmpty(p)).Select(p => p!).ToArray();
+
+        var opened = await roots.OpenAsync(user, rootId);
+        if (opened is not { } access)
+        {
+            http.Response.StatusCode = StatusCodes.Status404NotFound;
+            return;
+        }
+
+        if (!access.Permissions.CanDownload || paths.Length == 0)
+        {
+            http.Response.StatusCode = StatusCodes.Status403Forbidden;
+            return;
+        }
+
+        var fileName = paths.Length == 1
+            ? Path.GetFileNameWithoutExtension(paths[0].TrimEnd('/').Split('/').Last()) + ".zip"
+            : access.Root.Name + ".zip";
+
+        http.Response.ContentType = "application/zip";
+        http.Response.Headers[HeaderNames.ContentDisposition] =
+            new ContentDispositionHeaderValue("attachment") { FileNameStar = fileName }.ToString();
+
+        // ZipArchive schreibt synchron in den Zielstrom - für diese Antwort erlauben wir das.
+        var bodyControl = http.Features.Get<IHttpBodyControlFeature>();
+        if (bodyControl is not null)
+        {
+            bodyControl.AllowSynchronousIO = true;
+        }
+
+        using var archive = new ZipArchive(http.Response.Body, ZipArchiveMode.Create, leaveOpen: true);
+
+        foreach (var path in paths)
+        {
+            var entry = await access.Provider.GetAsync(path, cancellationToken);
+            if (entry is null)
+            {
+                continue;
+            }
+
+            await AddToArchiveAsync(archive, access.Provider, entry, entry.Name, cancellationToken);
+        }
     }
 
     private static async Task AddToArchiveAsync(

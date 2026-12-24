@@ -12,6 +12,10 @@
 <meta name="theme-color" content="#121419" media="(prefers-color-scheme: dark)" />
 <meta name="mobile-web-app-capable" content="yes" />
 <meta name="apple-mobile-web-app-title" content="MatFile" />
+<script>
+    // Bis zur Umstellung auf MatUi stand die Farbwahl in einem Cookie: einmal übernehmen, bevor das Boot-Skript sie liest.
+    try { const old = /(?:^|; )matfile\.theme=(light|dark)/.exec(document.cookie); if (old && !localStorage.getItem('mat-theme')) localStorage.setItem('mat-theme', old[1]); } catch { }
+</script>
 <script src="@UiAssets.BootScript" asp-append-version="true"></script>
 @foreach (var stylesheet in UiAssets.Stylesheets)
 {
