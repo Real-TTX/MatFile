@@ -97,7 +97,7 @@ foreach ($name in 'sftp', 'ftp', 'smb', 'webdav') {
 Start-Sleep -Seconds 3
 
 Invoke-Docker exec "$RemotePrefix-sftp" sh -c "mkdir -p /home/matfile/upload && chown matfile /home/matfile/upload" | Out-Null
-Invoke-Docker exec "$RemotePrefix-ftp" sh -c "rm -rf /ftp/matfile/* 2>/dev/null; chown -R matfile /ftp/matfile" | Out-Null
+Invoke-Docker exec "$RemotePrefix-ftp" sh -c "rm -rf /ftp/matfile/* 2>/dev/null; chown -R matfile /ftp/matfile; mkdir -p /dev/shm/klein && chmod 777 /dev/shm/klein" | Out-Null
 Invoke-Docker exec "$RemotePrefix-smb" sh -c "mkdir -p /share /share2; rm -rf /share/* /share2/* 2>/dev/null; chown -R matfile /share /share2" | Out-Null
 Invoke-Docker exec "$RemotePrefix-webdav" sh -c "rm -rf /var/lib/dav/data/* 2>/dev/null; true" | Out-Null
 Invoke-Docker exec $Container sh -c "rm -rf /storage/lokal && mkdir -p /storage/lokal && ln -s /etc /storage/lokal/hinaus && ln -s /data /storage/lokal/daten && chmod 777 /storage/lokal && mkdir -p /dev/shm/klein && chmod 777 /dev/shm/klein" | Out-Null
@@ -115,7 +115,8 @@ $places = @(
     @{ name = 'Server'; type = 'Smb'; path = ''; host = 'smb'; port = 445; share = ''; username = 'matfile'; password = $SmbPassword; sortOrder = 5 },
     @{ name = 'WebDAV'; type = 'WebDav'; path = ''; url = 'http://webdav'; username = 'matfile'; password = $WebDavPassword; sortOrder = 6 },
     @{ name = 'Klein'; type = 'Local'; path = '/dev/shm/klein'; sortOrder = 7 },
-    @{ name = 'Kaputt'; type = 'Sftp'; path = '/upload'; host = 'gibtsnicht'; port = 22; username = 'x'; password = 'y'; sortOrder = 8 })
+    @{ name = 'Klein FTP'; type = 'Ftp'; path = '/dev/shm/klein'; host = 'ftp'; port = 21; username = 'matfile'; password = $FtpPassword; sortOrder = 8 },
+    @{ name = 'Kaputt'; type = 'Sftp'; path = '/upload'; host = 'gibtsnicht'; port = 22; username = 'x'; password = 'y'; sortOrder = 9 })
 foreach ($place in $places) {
     $saved = New-MatRoot $BaseUrl $admin $place
     if ($saved.Status -ne 200) { Add-Result "Speicherort $($place.name) angelegt" $false "status=$($saved.Status) $($saved.Raw)" }
@@ -168,6 +169,10 @@ foreach ($name in 'Lokal', 'SFTP', 'FTP', 'SMB', 'Server', 'WebDAV') {
     Add-Result "${name}: Ordner angelegt" ($folder.Status -eq 201 -and $folder.Data.name -eq $umlaut) "status=$($folder.Status)"
     Add-Result "${name}: vergebener Name nennt das Element" ($again.Status -eq 409 -and $again.Data.current.id -eq $folder.Data.id) "status=$($again.Status)"
     $in = $folder.Data.id
+
+    # Klammern stehen bei manchen WebDAV-Servern unveraendert in der Antwort: der Ordner darf sich nicht selbst enthalten.
+    $brackets = App POST '/files/folders' @{ parentId = $in; name = 'Urlaub (2025)' }
+    Add-Result "${name}: Ordner mit Klammern ist leer" ($brackets.Status -eq 201 -and (Names $brackets.Data.id).Count -eq 0) "$($brackets.Status) $((Names $brackets.Data.id) -join ', ')"
 
     # In einem Zug
     $one = App POST "/files/files?parentId=$in&name=bild.jpg" $small
@@ -265,16 +270,48 @@ Add-Result "Kein Weg aus dem Speicherort hinaus" (@($outside | Where-Object { $_
 $write = App POST "/files/files?parentId=$(Id $localId 'daten')&name=fremd.txt" ([byte[]](1, 2, 3))
 Add-Result "Auch nicht zum Schreiben" ($write.Status -eq 404) "status=$($write.Status)"
 
-# --- Voller Datentraeger: /dev/shm eines Containers fasst 64 MB -----------
-$tiny = $locations.Data.items | Where-Object { $_.name -eq 'Klein' }
-$full = 0
-foreach ($i in 1..5) {
-    $answer = App POST "/files/files?parentId=$($tiny.id)&name=voll$i.bin" $large
-    if ($answer.Status -ne 201) { $full = $answer.Status; break }
+# --- Ein Link ist selbst gemeint, nie sein Ziel ----------------------------
+Invoke-Docker exec "$RemotePrefix-sftp" sh -c "cd /home/matfile && rm -rf ziel && mkdir -p ziel upload/projekt && echo wichtig > ziel/a.txt && ln -s ../ziel upload/verweis && ln -s ../../ziel upload/projekt/daten && ln -s ../../ziel/a.txt upload/projekt/datei && echo b > upload/projekt/b.txt && chown -hR matfile ziel upload" | Out-Null
+$sftpId = [long](((Get-MatJson "$BaseUrl/api/fs/roots" $admin).Data | Where-Object { $_.name -eq 'SFTP' }).id)
+$moved = App POST "/files/items/$(Id $sftpId 'verweis')/rename" @{ name = 'anders' }
+$state = (Invoke-Docker exec "$RemotePrefix-sftp" sh -c "cat /home/matfile/ziel/a.txt; readlink /home/matfile/upload/anders" | Out-String) -replace '\s+', ' '
+Add-Result "SFTP: Link umbenannt, Ziel bleibt" ($moved.Status -eq 200 -and $state.Trim() -eq 'wichtig ../ziel') "$($moved.Status) $state"
+$link = Remove-Item-App (Id $sftpId 'anders')
+$tree = Remove-Item-App (Id $sftpId 'projekt')
+$state = (Invoke-Docker exec "$RemotePrefix-sftp" sh -c "cat /home/matfile/ziel/a.txt; ls -A /home/matfile/upload" | Out-String) -replace '\s+', ' '
+Add-Result "SFTP: Link und Ordner mit Links geloescht, Ziel bleibt" ($link -eq 204 -and $tree -eq 204 -and $state.Trim() -eq 'wichtig') "$link $tree $state"
+
+Invoke-Docker exec $Container sh -c "cd /storage/lokal && head -c 5000 /dev/urandom > echt.bin && ln -s echt.bin zeiger.bin" | Out-Null
+$real = App GET "/files/items/$(Id $localId 'echt.bin')/content"
+$pointer = App GET "/files/items/$(Id $localId 'zeiger.bin')/content"
+Add-Result "Link auf eine Datei liefert sie ganz" ($pointer.Status -eq 200 -and $pointer.Bytes.Length -eq 5000 -and (Hash $pointer.Bytes) -eq (Hash $real.Bytes)) "bytes=$($pointer.Bytes.Length)"
+
+# --- Ein Leerzeichen am Ende ist ein anderer Name -------------------------
+Invoke-Docker exec $Container sh -c "cd /storage/lokal && echo eins > 'a.txt' && echo zwei > 'a.txt '" | Out-Null
+Invoke-Docker exec "$RemotePrefix-sftp" sh -c "cd /home/matfile/upload && echo eins > 'a.txt' && echo zwei > 'a.txt ' && chown matfile a*" | Out-Null
+foreach ($name in 'Lokal', 'SFTP') {
+    $place = $locations.Data.items | Where-Object { $_.name -eq $name }
+    $spaced = (App GET "/files/items?parentId=$($place.id)").Data.items | Where-Object { $_.name -eq 'a.txt ' }
+    $content = App GET "/files/items/$($spaced.id)/content"
+    $gone = Remove-Item-App $spaced.id
+    $left = @(Names $place.id | Where-Object { $_ -like 'a.txt*' })
+    Add-Result "${name}: Leerzeichen am Ende" (
+        [System.Text.Encoding]::ASCII.GetString($content.Bytes).Trim() -eq 'zwei' -and $gone -eq 204 -and $left.Count -eq 1 -and $left[0] -ceq 'a.txt') "$gone '$($left -join "','")'"
 }
-$leftover = (Invoke-Docker exec $Container sh -c "find /dev/shm/klein -name '*.matfile-*'" | Out-String).Trim()
-Add-Result "Voller Datentraeger" ($full -eq 507 -and -not $leftover) "status=$full rest='$leftover'"
-Invoke-Docker exec $Container sh -c "rm -rf /dev/shm/klein" | Out-Null
+
+# --- Voller Datentraeger: /dev/shm eines Containers fasst 64 MB -----------
+foreach ($full in @{ name = 'Klein'; container = $Container }, @{ name = 'Klein FTP'; container = "$RemotePrefix-ftp" }) {
+    $tiny = $locations.Data.items | Where-Object { $_.name -eq $full.name }
+    $status = 0; $stored = 0
+    foreach ($i in 1..5) {
+        $answer = App POST "/files/files?parentId=$($tiny.id)&name=voll$i.bin" $large
+        if ($answer.Status -ne 201) { $status = $answer.Status; break }
+        $stored++
+    }
+    $files = @((Invoke-Docker exec $full.container sh -c "find /dev/shm/klein -type f -size -17000k; find /dev/shm/klein -type f | wc -l" | Out-String).Trim() -split '\s+')
+    Add-Result "$($full.name): voller Datentraeger" ($status -eq 507 -and $files.Count -eq 1 -and [int]$files[0] -eq $stored) "status=$status gespeichert=$stored dort=$($files -join ' ')"
+    Invoke-Docker exec $full.container sh -c "rm -rf /dev/shm/klein" | Out-Null
+}
 
 # --- Ein Speicherort, der nicht antwortet ---------------------------------
 $broken = $locations.Data.items | Where-Object { $_.name -eq 'Kaputt' }
@@ -292,6 +329,18 @@ Add-Result "Gegenstelle ist wieder da" ((App GET "/files/items?parentId=$($sftp.
 
 $everywhere = App GET '/files/search?q=zweite'
 Add-Result "Suche ueberall sagt, dass einer fehlt" ($everywhere.Status -eq 200 -and $everywhere.Data.isPartial -eq $true) "partial=$($everywhere.Data.isPartial)"
+
+# --- Ein Speicherort auf / zeigt MatFiles eigene Daten nicht ---------------
+[void](New-MatRoot $BaseUrl $admin @{ name = 'Alles'; type = 'Local'; path = '/'; sortOrder = 10 })
+$allId = [long](((Get-MatJson "$BaseUrl/api/fs/roots" $admin).Data | Where-Object { $_.name -eq 'Alles' }).id)
+$hostname = App GET "/files/items/$(Id $allId 'etc/hostname')/content"
+$secret = foreach ($path in 'data/matfile.db', 'storage/lokal/daten/matfile.db', 'proc/self/environ', 'proc/self/root/data/matfile.db', 'proc/1/environ') {
+    (App GET "/files/items/$(Id $allId $path)/content").Status
+}
+$top = Names (Id $allId '')
+Add-Result "Ueber / kommt niemand an die Daten von MatFile" (
+    $hostname.Status -eq 200 -and @($secret | Where-Object { $_ -ne 404 }).Count -eq 0 -and $top -contains 'etc' -and $top -notcontains 'data' -and $top -notcontains 'proc') (
+    "$($hostname.Status) $($secret -join ' ') $($top -join ',')")
 
 # --- Protokoll und Trennen -----------------------------------------------
 $log = Invoke-WebRequest "$BaseUrl/Admin/Activity" -WebSession $admin -UseBasicParsing

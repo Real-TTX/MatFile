@@ -20,14 +20,17 @@ public sealed class LocalStorageProvider : IStorageProvider, IPermissionStorage,
     {
         _basePath = root.BasePath;
 
+        // Unter /proc stehen die Umgebung von MatFile samt Schlüsseln und jede Datei noch einmal; ein Speicherort auf "/" reichte bis dorthin.
+        string[] system = OperatingSystem.IsLinux() ? ["/proc"] : [];
+
         if (string.IsNullOrWhiteSpace(protectedPath))
         {
-            _protectedPaths = [];
+            _protectedPaths = system;
             return;
         }
 
         var directory = Path.TrimEndingDirectorySeparator(Path.GetFullPath(protectedPath));
-        _protectedPaths = [directory, PathGuard.RealPath(directory) ?? directory];
+        _protectedPaths = [directory, PathGuard.RealPath(directory) ?? directory, .. system];
     }
 
     public StorageType StorageType => StorageType.Local;

@@ -15,6 +15,7 @@ public class PathGuardTests
     [InlineData("/Ordner/", "Ordner")]
     [InlineData("\\Ordner\\Datei.txt", "Ordner/Datei.txt")]
     [InlineData("///a///", "a")]
+    [InlineData("Ordner /a.txt ", "Ordner /a.txt ")]
     public void Normalize_bringt_pfade_in_die_interne_form(string? input, string expected)
         => Assert.Equal(expected, PathGuard.Normalize(input));
 
