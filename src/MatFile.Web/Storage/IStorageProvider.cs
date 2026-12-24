@@ -20,7 +20,11 @@ public interface IStorageProvider
     Task<StorageEntry?> GetAsync(string relativePath, CancellationToken cancellationToken = default);
 
     /// <summary>Öffnet eine Datei zum Lesen (Download, Vorschau, Streaming).</summary>
-    Task<Stream> OpenReadAsync(string relativePath, CancellationToken cancellationToken = default);
+    Task<Stream> OpenReadAsync(string relativePath, CancellationToken cancellationToken = default)
+        => OpenReadAsync(relativePath, 0, cancellationToken);
+
+    /// <summary>Dasselbe ab einer Stelle: wer in einem Film springt, soll nicht alles davor übertragen lassen.</summary>
+    Task<Stream> OpenReadAsync(string relativePath, long start, CancellationToken cancellationToken = default);
 
     // ---------------------------------------------------------------- Schreibend
 

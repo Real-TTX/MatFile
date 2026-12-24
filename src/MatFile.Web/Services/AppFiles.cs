@@ -168,7 +168,7 @@ public sealed class AppFiles(StorageRootService roots, FileOperationService oper
             ContentTypeOf(entry.Name),
             ETagOf(entry),
             Utc(entry.ModifiedDate),
-            new StorageReadStream(token => place.Provider.OpenReadAsync(path, token), entry.Size));
+            new StorageReadStream((start, token) => place.Provider.OpenReadAsync(path, start, token), entry.Size));
     }
 
     /// <summary>Sucht nach Namen, unter einem Ordner oder in allen Speicherorten der Person.</summary>

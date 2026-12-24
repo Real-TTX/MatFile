@@ -20,7 +20,7 @@ public sealed class SmbStorageProvider : IStorageProvider, IStorageSpace
     public SmbStorageProvider(StorageRoot root, ConnectionSettings settings, string? password)
     {
         _settings = settings;
-        _basePath = PathGuard.Normalize(root.BasePath);
+        _basePath = PathGuard.Normalize(root.BasePath.Trim());
         _password = password;
     }
 
@@ -77,7 +77,7 @@ public sealed class SmbStorageProvider : IStorageProvider, IStorageSpace
     {
         var normalized = PathGuard.Normalize(relativePath);
 
-        if (normalized.Split('/').Any(segment => segment is ".." or "."))
+        if (RemotePath.HasDotSegment(normalized))
         {
             throw StorageException.InvalidPath(normalized);
         }
@@ -461,7 +461,7 @@ public sealed class SmbStorageProvider : IStorageProvider, IStorageSpace
         }
     }
 
-    public Task<Stream> OpenReadAsync(string relativePath, CancellationToken cancellationToken = default)
+    public Task<Stream> OpenReadAsync(string relativePath, long start, CancellationToken cancellationToken = default)
     {
         var normalized = PathGuard.Normalize(relativePath);
         var remote = Resolve(normalized);
@@ -479,7 +479,8 @@ public sealed class SmbStorageProvider : IStorageProvider, IStorageSpace
             session.Store.GetFileInformation(out var info, handle, FileInformationClass.FileStandardInformation);
             var length = info is FileStandardInformation standard ? standard.EndOfFile : 0;
 
-            return Task.FromResult<Stream>(new SmbReadStream(session, handle, length, (int)session.Client.MaxReadSize));
+            return Task.FromResult<Stream>(
+                new SmbReadStream(session, handle, length, (int)session.Client.MaxReadSize) { Position = start });
         }
         catch
         {
@@ -632,8 +633,9 @@ public sealed class SmbStorageProvider : IStorageProvider, IStorageSpace
 
         EnsureParent(session, targetPath);
 
+        // Nur das Recht zu löschen, mehr braucht Umbenennen nicht: Vollzugriff hat ein Konto mit "Ändern" nicht.
         var status = session.Store.CreateFile(out var handle, out _, source,
-            AccessMask.GENERIC_ALL | AccessMask.SYNCHRONIZE, FileAttributes.Normal, ShareAccess.None,
+            AccessMask.DELETE | AccessMask.SYNCHRONIZE, FileAttributes.Normal, ShareAccess.None,
             CreateDisposition.FILE_OPEN,
             isDirectory ? CreateOptions.FILE_DIRECTORY_FILE : CreateOptions.FILE_SYNCHRONOUS_IO_ALERT, null);
 

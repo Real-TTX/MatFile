@@ -126,7 +126,7 @@ public sealed class JobRunner : BackgroundService
         catch (Exception exception)
         {
             job.Status = JobStatus.Failed;
-            job.ErrorMessage = "error";
+            job.ErrorMessage = StorageFailure.CodeOf(exception) ?? "error";
             _logger.LogError(exception, "Job {JobId} fehlgeschlagen", jobId);
         }
         finally

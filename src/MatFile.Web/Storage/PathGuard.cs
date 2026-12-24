@@ -12,28 +12,14 @@ public static class PathGuard
     /// <summary>So vielen Links folgt auch Linux höchstens.</summary>
     private const int MaxLinks = 40;
 
-    /// <summary>Bringt einen relativen Pfad in die interne Form: Schrägstriche, ohne führende/abschließende Trenner.</summary>
+    /// <summary>
+    /// Bringt einen relativen Pfad in die interne Form: Schrägstriche, ohne führende/abschließende Trenner.
+    /// Leerzeichen bleiben stehen: "a.txt" und "a.txt " sind zwei Dateien. Wer einen getippten Namen annimmt, kürzt ihn selbst.
+    /// </summary>
     public static string Normalize(string? relativePath)
-    {
-        if (string.IsNullOrWhiteSpace(relativePath))
-        {
-            return string.Empty;
-        }
+        => string.IsNullOrWhiteSpace(relativePath) ? string.Empty : WithoutOuterSlashes(relativePath);
 
-        var value = relativePath.Replace('\\', '/').Trim();
-
-        while (value.StartsWith('/'))
-        {
-            value = value[1..];
-        }
-
-        while (value.EndsWith('/'))
-        {
-            value = value[..^1];
-        }
-
-        return value;
-    }
+    private static string WithoutOuterSlashes(string value) => value.Replace('\\', '/').Trim('/');
 
     /// <summary>Elternpfad in interner Form, oder null auf oberster Ebene.</summary>
     public static string? GetParent(string? relativePath)
@@ -50,8 +36,9 @@ public static class PathGuard
 
     public static string Combine(string? relativePath, string name)
     {
+        // Der Name auch dann, wenn er nur aus Leerzeichen besteht - ohne ihn stünde hier der Ordner selbst.
         var normalized = Normalize(relativePath);
-        return normalized.Length == 0 ? Normalize(name) : $"{normalized}/{Normalize(name)}";
+        return normalized.Length == 0 ? WithoutOuterSlashes(name) : $"{normalized}/{WithoutOuterSlashes(name)}";
     }
 
     /// <summary>Ein einzelner Datei- oder Ordnername darf keine Trenner und keine Sonderformen enthalten.</summary>
@@ -108,7 +95,7 @@ public static class PathGuard
             return false;
         }
 
-        if (!allowLinksOutside && !StaysInside(root, candidate))
+        if (!allowLinksOutside && Follow(root, candidate) is null)
         {
             return false;
         }
@@ -136,11 +123,15 @@ public static class PathGuard
         return candidate.StartsWith(prefix, Comparison);
     }
 
+    /// <summary>Wo ein Pfad wirklich hinführt: derselbe Ort ohne einen Link auf dem Weg. Null, wenn sich das nicht klären lässt.</summary>
+    public static string? RealPath(string fullPath)
+        => Path.GetPathRoot(fullPath) is { Length: > 0 } root ? Follow(root, fullPath) : null;
+
     /// <summary>
     /// Folgt jedem Link auf dem Weg, nicht nur dem letzten: "Link/Datei.txt" führt genauso hinaus wie der Link selbst.
-    /// Was es nicht gibt, gilt als unverdächtig (z. B. beim Anlegen).
+    /// Null, sobald es aus dem Root hinausgeht. Was es nicht gibt, gilt als unverdächtig (z. B. beim Anlegen).
     /// </summary>
-    private static bool StaysInside(string root, string candidate)
+    private static string? Follow(string root, string candidate)
     {
         // Bei "/" und "C:\" gehört das Trennzeichen zum Root.
         var separators = new[] { Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar };
@@ -160,7 +151,7 @@ public static class PathGuard
             catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
             {
                 // Nicht lesbar: lieber nicht ausliefern.
-                return false;
+                return null;
             }
 
             if (link is null)
@@ -172,7 +163,7 @@ public static class PathGuard
             var target = Path.GetFullPath(Path.Combine(current, link));
             if (++links > MaxLinks || !IsInside(root, target))
             {
-                return false;
+                return null;
             }
 
             // Auch der Weg zum Ziel kann über Links führen, also noch einmal von vorn.
@@ -184,7 +175,7 @@ public static class PathGuard
             current = root;
         }
 
-        return true;
+        return current;
     }
 
     /// <summary>

@@ -21,6 +21,8 @@ public static class StorageFailure
         PathTooLongException => "invalid_name",
         IOException io when IsDiskFull(io) => "space_full",
         FtpCommandException { CompletionCode: "452" or "552" } => "space_full",
+        // 550 heißt auch "gibt es nicht" - das haben die Anbieter aber gerade erst geprüft.
+        FtpCommandException { CompletionCode: "550" or "553" } => "access_denied",
         IOException or SocketException or TimeoutException or HttpRequestException or SshException or FtpException
             or XmlException or UriFormatException => "root_unavailable",
         _ => null

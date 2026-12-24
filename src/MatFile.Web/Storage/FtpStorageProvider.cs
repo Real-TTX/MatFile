@@ -30,6 +30,12 @@ public sealed class FtpStorageProvider : IStorageProvider, IPermissionStorage
     public StorageType StorageType => StorageType.Ftp;
 
     /// <summary>
+    /// So lange darf der Server nach dem letzten Byte brauchen, bis er den Empfang bestätigt.
+    /// Manche schreiben erst dann weg, was sie bekommen haben.
+    /// </summary>
+    public TimeSpan ConfirmLimit { get; init; } = TimeSpan.FromMinutes(5);
+
+    /// <summary>
     /// Verbindung aus dem Pool oder eine neue. Gehört in ein using - beim Verlassen
     /// geht sie zurück in den Pool.
     /// </summary>
@@ -37,7 +43,7 @@ public sealed class FtpStorageProvider : IStorageProvider, IPermissionStorage
     {
         if (_pool is null)
         {
-            return new ConnectionPool<AsyncFtpClient>(c => c.IsConnected, c => c.Dispose())
+            return new ConnectionPool<AsyncFtpClient>(c => c.IsConnected, c => c.Dispose(), perKey: 0)
                 .Rent("einmalig", () => CreateAsync(cancellationToken).GetAwaiter().GetResult());
         }
 
@@ -82,7 +88,8 @@ public sealed class FtpStorageProvider : IStorageProvider, IPermissionStorage
 
     private string Resolve(string? relativePath)
     {
-        if (!RemotePath.TryResolve(_basePath, relativePath, out var full))
+        // FluentFTP schneidet Leerzeichen am Ende ab: aus "a.txt " würde "a.txt" - und die falsche Datei gelöscht.
+        if (!RemotePath.TryResolve(_basePath, relativePath, out var full) || char.IsWhiteSpace(full[^1]))
         {
             throw StorageException.InvalidPath(PathGuard.Normalize(relativePath));
         }
@@ -121,7 +128,7 @@ public sealed class FtpStorageProvider : IStorageProvider, IPermissionStorage
 
         var entries = items
             .Where(item => item.Name is not ("." or ".."))
-            .Select(item => ToEntry(item, PathGuard.Combine(normalized, item.Name)))
+            .Select(item => ToEntry(item, PathGuard.Combine(normalized, ListedName(item))))
             .OrderByDescending(e => e.IsDirectory)
             .ThenBy(e => e.Name, StringComparer.OrdinalIgnoreCase)
             .ToList();
@@ -142,24 +149,19 @@ public sealed class FtpStorageProvider : IStorageProvider, IPermissionStorage
         using var lease = Connect(cancellationToken);
         var client = lease.Client;
 
-        if (await client.DirectoryExists(remote, cancellationToken))
-        {
-            return new StorageEntry(NameOf(normalized), normalized, true, 0,
-                await SafeModifiedAsync(client, remote, cancellationToken));
-        }
+        var isDirectory = await client.DirectoryExists(remote, cancellationToken);
 
-        if (!await client.FileExists(remote, cancellationToken))
+        if (!isDirectory && !await client.FileExists(remote, cancellationToken))
         {
             return null;
         }
 
-        var size = await client.GetFileSize(remote, -1, cancellationToken);
+        var (size, modified) = await DetailsAsync(client, remote, isDirectory, cancellationToken);
 
-        return new StorageEntry(NameOf(normalized), normalized, false, Math.Max(0, size),
-            await SafeModifiedAsync(client, remote, cancellationToken), NameOf(normalized).StartsWith('.'));
+        return new StorageEntry(NameOf(normalized), normalized, isDirectory, size, modified, NameOf(normalized).StartsWith('.'));
     }
 
-    public async Task<Stream> OpenReadAsync(string relativePath, CancellationToken cancellationToken = default)
+    public async Task<Stream> OpenReadAsync(string relativePath, long start, CancellationToken cancellationToken = default)
     {
         var normalized = PathGuard.Normalize(relativePath);
         var remote = Resolve(normalized);
@@ -174,13 +176,27 @@ public sealed class FtpStorageProvider : IStorageProvider, IPermissionStorage
                 throw StorageException.NotFound(normalized);
             }
 
-            var stream = await client.OpenRead(remote, FtpDataType.Binary, 0, token: cancellationToken);
-            return new ClientStream(lease, stream);
+            return await OpenAtAsync(lease, remote, start, cancellationToken);
         }
         catch
         {
             lease.Dispose();
             throw;
+        }
+    }
+
+    private static async Task<Stream> OpenAtAsync(
+        ConnectionPool<AsyncFtpClient>.Lease lease, string remote, long start, CancellationToken cancellationToken)
+    {
+        try
+        {
+            return new ClientStream(lease, await lease.Client.OpenRead(remote, FtpDataType.Binary, start, token: cancellationToken));
+        }
+        catch (FtpCommandException exception) when (start > 0 && exception.CompletionCode is "500" or "501" or "502" or "504")
+        {
+            // Der Server kennt REST nicht: dann geht es nur von vorn.
+            var stream = await lease.Client.OpenRead(remote, FtpDataType.Binary, 0, token: cancellationToken);
+            return await new ClientStream(lease, stream).StartAtAsync(start, cancellationToken);
         }
     }
 
@@ -206,7 +222,7 @@ public sealed class FtpStorageProvider : IStorageProvider, IPermissionStorage
             }
 
             var stream = await client.OpenWrite(remote, FtpDataType.Binary, false, cancellationToken);
-            return new ClientStream(lease, stream);
+            return new ClientStream(lease, stream, ConfirmLimit, cancellationToken);
         }
         catch
         {
@@ -228,7 +244,11 @@ public sealed class FtpStorageProvider : IStorageProvider, IPermissionStorage
             throw StorageException.Conflict(normalized);
         }
 
-        await client.CreateDirectory(remote, true, cancellationToken);
+        // FluentFTP meldet ein verweigertes MKD nur mit false. Den Ordner gab es eben noch nicht, also fehlt das Recht.
+        if (!await client.CreateDirectory(remote, true, cancellationToken) && !await client.DirectoryExists(remote, cancellationToken))
+        {
+            throw StorageException.AccessDenied();
+        }
 
         return new StorageEntry(NameOf(normalized), normalized, true, 0, DateTime.UtcNow);
     }
@@ -375,42 +395,92 @@ public sealed class FtpStorageProvider : IStorageProvider, IPermissionStorage
 
     private static string NameOf(string normalized) => normalized[(normalized.LastIndexOf('/') + 1)..];
 
+    /// <summary>
+    /// Der Name mit den Leerzeichen am Ende: der Parser für LIST schneidet sie ab, und in der Liste stünde der Name eines anderen
+    /// Eintrags. Der für MLSD lässt sie stehen und behält die Zeile nicht.
+    /// </summary>
+    private static string ListedName(FtpListItem item)
+        => item.Input is { } line && item.Type != FtpObjectType.Link ? item.Name.TrimEnd() + line[line.TrimEnd().Length..] : item.Name;
+
+    /// <summary>
+    /// Größe und Stand aus derselben Quelle wie die Liste: SIZE kennt nicht jeder Server, und MDTM nennt Sekunden, die der Liste fehlen.
+    /// SIZE und MDTM bleiben für das, was dort nicht steht (Namen mit Punkt), und für Links, deren Größe dort die ihres Textes ist.
+    /// </summary>
+    private static async Task<(long Size, DateTime Modified)> DetailsAsync(
+        AsyncFtpClient client, string remote, bool isDirectory, CancellationToken cancellationToken)
+    {
+        FtpListItem? item = null;
+
+        try
+        {
+            item = await client.GetObjectInfo(remote, false, cancellationToken);
+        }
+        catch (FtpCommandException)
+        {
+            // Der Ordner darüber lässt sich nicht auflisten.
+        }
+
+        if (item is not null && item.Type != FtpObjectType.Link)
+        {
+            return (isDirectory ? 0 : Math.Max(0, item.Size), ModifiedOf(item.Modified));
+        }
+
+        var size = isDirectory ? 0 : await client.GetFileSize(remote, -1, cancellationToken);
+        return (Math.Max(0, size), await SafeModifiedAsync(client, remote, cancellationToken));
+    }
+
     private static async Task<DateTime> SafeModifiedAsync(AsyncFtpClient client, string remote, CancellationToken cancellationToken)
     {
         try
         {
-            var value = await client.GetModifiedTime(remote, cancellationToken);
-            return value == DateTime.MinValue ? DateTime.UtcNow : value.ToUniversalTime();
+            return ModifiedOf(await client.GetModifiedTime(remote, cancellationToken));
         }
         catch (FtpException)
         {
             // Nicht jeder Server unterstützt MDTM.
-            return DateTime.UtcNow;
+            return DateTime.UnixEpoch;
         }
     }
 
+    /// <summary>
+    /// Ein unbekannter Stand bleibt immer derselbe - mit der Uhrzeit von jetzt sähe die Datei bei jedem Aufruf geändert aus. FTP nennt seine Zeiten
+    /// in UTC, unabhängig davon, in welcher Zeitzone MatFile läuft.
+    /// </summary>
+    private static DateTime ModifiedOf(DateTime value)
+        => value == DateTime.MinValue ? DateTime.UnixEpoch
+            : value.Kind == DateTimeKind.Unspecified ? DateTime.SpecifyKind(value, DateTimeKind.Utc)
+            : value.ToUniversalTime();
+
     private static StorageEntry ToEntry(FtpListItem item, string relativePath) => new(
-        item.Name,
+        ListedName(item),
         relativePath,
         item.Type == FtpObjectType.Directory,
         item.Type == FtpObjectType.Directory ? 0 : Math.Max(0, item.Size),
-        item.Modified == DateTime.MinValue ? DateTime.UtcNow : item.Modified.ToUniversalTime(),
+        ModifiedOf(item.Modified),
         item.Name.StartsWith('.'),
         item.Type == FtpObjectType.Link);
 
     /// <summary>
     /// Hält die geliehene Verbindung, solange der Strom gebraucht wird, und gibt sie
-    /// danach in den Pool zurück.
+    /// danach in den Pool zurück. Beim Schreiben wartet er am Ende auf das Urteil des Servers.
     /// </summary>
     private sealed class ClientStream : Stream
     {
         private readonly ConnectionPool<AsyncFtpClient>.Lease _lease;
         private readonly Stream _inner;
+        private readonly TimeSpan? _confirmLimit;
+        private readonly CancellationToken _cancellation;
+        private bool _closed;
 
-        public ClientStream(ConnectionPool<AsyncFtpClient>.Lease lease, Stream inner)
+        /// <param name="confirmLimit">Nur beim Schreiben: so lange wird auf die Bestätigung gewartet.</param>
+        /// <param name="cancellation">Bricht sie das Schreiben ab, ist der Fehler danach keiner.</param>
+        public ClientStream(
+            ConnectionPool<AsyncFtpClient>.Lease lease, Stream inner, TimeSpan? confirmLimit = null, CancellationToken cancellation = default)
         {
             _lease = lease;
             _inner = inner;
+            _confirmLimit = confirmLimit;
+            _cancellation = cancellation;
         }
 
         public override bool CanRead => _inner.CanRead;
@@ -444,19 +514,81 @@ public sealed class FtpStorageProvider : IStorageProvider, IPermissionStorage
 
         public override async ValueTask DisposeAsync()
         {
-            await _inner.DisposeAsync();
-            _lease.Dispose();
+            await CloseAsync();
+            GC.SuppressFinalize(this);
         }
 
         protected override void Dispose(bool disposing)
         {
             if (disposing)
             {
-                _inner.Dispose();
-                _lease.Dispose();
+                CloseAsync().GetAwaiter().GetResult();
             }
 
             base.Dispose(disposing);
+        }
+
+        private async Task CloseAsync()
+        {
+            // Ein ZIP schließt seinen Strom selbst, danach noch einmal der, der ihn geöffnet hat.
+            if (_closed)
+            {
+                return;
+            }
+
+            _closed = true;
+
+            try
+            {
+                await _inner.DisposeAsync();
+
+                if (_confirmLimit is { } limit)
+                {
+                    await ConfirmAsync(limit);
+                }
+            }
+            finally
+            {
+                _lease.Dispose();
+            }
+        }
+
+        /// <summary>
+        /// Erst nach dem letzten Byte sagt der Server, ob er die Datei behalten hat. Liest niemand diese Antwort, verwirft FluentFTP
+        /// sie vor dem nächsten Befehl - und eine Datei, für die der Platz nicht gereicht hat, gälte als gespeichert.
+        /// </summary>
+        private async Task ConfirmAsync(TimeSpan limit)
+        {
+            var client = _lease.Client;
+            var usual = client.Config.ReadTimeout;
+            FtpReply reply;
+
+            try
+            {
+                client.Config.ReadTimeout = (int)limit.TotalMilliseconds;
+                reply = await client.GetReply(CancellationToken.None);
+            }
+            catch (Exception exception)
+            {
+                _lease.Broken = true;
+                _cancellation.ThrowIfCancellationRequested();
+                throw new StorageException("connection_failed", exception.Message);
+            }
+            finally
+            {
+                client.Config.ReadTimeout = usual;
+            }
+
+            if (reply.Success)
+            {
+                return;
+            }
+
+            _lease.Broken = string.IsNullOrEmpty(reply.Code);
+            _cancellation.ThrowIfCancellationRequested();
+
+            // "Local error" am Ende eines Uploads: so nennt vsftpd eine volle Platte, statt 452 zu melden.
+            throw reply.Code == "451" ? StorageException.SpaceFull() : new FtpCommandException(reply);
         }
     }
 }

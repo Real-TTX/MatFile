@@ -2,10 +2,9 @@ namespace MatFile.Web.Storage;
 
 /// <summary>
 /// Der Inhalt einer Datei, der erst beim ersten Lesen geöffnet wird: eine Antwort ohne Inhalt (304, 416, HEAD) kostet
-/// den Speicherort nichts. Mit ihm gehen Bereiche überall - auch dort, wo die Gegenstelle nur von vorn liefert (FTP, WebDAV):
-/// dann wird der Anfang gelesen und verworfen.
+/// den Speicherort nichts, und bis dahin lässt sich die Stelle noch wählen. Geöffnet wird gleich dort.
 /// </summary>
-public sealed class StorageReadStream(Func<CancellationToken, Task<Stream>> open, long length) : Stream
+public sealed class StorageReadStream(Func<long, CancellationToken, Task<Stream>> open, long length) : Stream
 {
     private Stream? _inner;
     private long _position;
@@ -30,34 +29,10 @@ public sealed class StorageReadStream(Func<CancellationToken, Task<Stream>> open
             return 0;
         }
 
-        _inner ??= await OpenAsync(cancellationToken);
+        _inner ??= await open(_position, cancellationToken);
         var read = await _inner.ReadAsync(buffer[..wanted], cancellationToken);
         _position += read;
         return read;
-    }
-
-    private async Task<Stream> OpenAsync(CancellationToken cancellationToken)
-    {
-        var stream = await open(cancellationToken);
-
-        try
-        {
-            if (_position > 0 && stream.CanSeek)
-            {
-                stream.Seek(_position, SeekOrigin.Begin);
-            }
-            else
-            {
-                await stream.SkipAsync(_position, cancellationToken);
-            }
-
-            return stream;
-        }
-        catch
-        {
-            await stream.DisposeAsync();
-            throw;
-        }
     }
 
     public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
@@ -103,6 +78,29 @@ public sealed class StorageReadStream(Func<CancellationToken, Task<Stream>> open
 
 public static class StreamSkipping
 {
+    /// <summary>Stellt einen gerade geöffneten Strom auf diese Stelle: mit einem Sprung, wo das geht, sonst wird der Anfang gelesen und verworfen.</summary>
+    public static async Task<Stream> StartAtAsync(this Stream stream, long start, CancellationToken cancellationToken)
+    {
+        try
+        {
+            if (start > 0 && stream.CanSeek)
+            {
+                stream.Position = start;
+            }
+            else
+            {
+                await stream.SkipAsync(start, cancellationToken);
+            }
+
+            return stream;
+        }
+        catch
+        {
+            await stream.DisposeAsync();
+            throw;
+        }
+    }
+
     /// <summary>Liest so viele Bytes und verwirft sie; hört früher auf, wenn der Strom zu Ende ist.</summary>
     public static async Task SkipAsync(this Stream stream, long count, CancellationToken cancellationToken)
     {

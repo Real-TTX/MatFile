@@ -66,10 +66,12 @@ builder.Services.AddSingleton<SecretProtector>();
 
 builder.Services.AddHttpClient(StorageProviderFactory.WebDavClient, client =>
 {
-    client.Timeout = TimeSpan.FromSeconds(30);
+    // Diese Grenze gälte auch für den Inhalt: eine große Datei käme nie an. Der Provider begrenzt jede Anfrage selbst.
+    client.Timeout = Timeout.InfiniteTimeSpan;
 })
-.ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler
+.ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler
 {
+    ConnectTimeout = TimeSpan.FromSeconds(15),
     // Umleitungen behandelt der Provider selbst - beim automatischen Folgen
     // verwirft HttpClient den Authorization-Header.
     AllowAutoRedirect = false

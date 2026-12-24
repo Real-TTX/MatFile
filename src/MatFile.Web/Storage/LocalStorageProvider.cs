@@ -9,18 +9,25 @@ namespace MatFile.Web.Storage;
 public sealed class LocalStorageProvider : IStorageProvider, IPermissionStorage, IStorageSpace
 {
     private readonly string _basePath;
-    private readonly string? _protectedPath;
+    private readonly string[] _protectedPaths;
 
     /// <param name="protectedPath">
     /// Verzeichnis, das nie ausgeliefert wird - MatFiles eigenes /data mit Datenbank und Schlüsseln.
     /// Liegt der Speicherort darüber (etwa auf "/"), bleibt es unsichtbar statt den Pfad zu verbieten.
+    /// Das gilt auch für jeden Link, der dorthin führt.
     /// </param>
     public LocalStorageProvider(StorageRoot root, string? protectedPath = null)
     {
         _basePath = root.BasePath;
-        _protectedPath = string.IsNullOrWhiteSpace(protectedPath)
-            ? null
-            : Path.TrimEndingDirectorySeparator(Path.GetFullPath(protectedPath));
+
+        if (string.IsNullOrWhiteSpace(protectedPath))
+        {
+            _protectedPaths = [];
+            return;
+        }
+
+        var directory = Path.TrimEndingDirectorySeparator(Path.GetFullPath(protectedPath));
+        _protectedPaths = [directory, PathGuard.RealPath(directory) ?? directory];
     }
 
     public StorageType StorageType => StorageType.Local;
@@ -45,25 +52,33 @@ public sealed class LocalStorageProvider : IStorageProvider, IPermissionStorage,
 
         var entries = new List<StorageEntry>();
         var directory = new DirectoryInfo(fullPath);
+        var realFolder = PathGuard.RealPath(fullPath) ?? fullPath;
 
         foreach (var info in directory.EnumerateFileSystemInfos())
         {
             cancellationToken.ThrowIfCancellationRequested();
 
-            var childPath = PathGuard.Combine(normalized, info.Name);
+            // Seit dem Lesen der Namen verschwunden - sonst schlüge gleich die ganze Liste fehl.
+            if (!info.Exists)
+            {
+                continue;
+            }
+
+            // Nur ein Link führt woandershin; dem zu folgen kostet je Eintrag mehr als alles andere hier.
+            var isLink = info.Attributes.HasFlag(FileAttributes.ReparsePoint);
 
             // Symlinks, die aus dem Root herausführen, werden nicht angezeigt.
-            if (!PathGuard.IsLinkTargetInside(_basePath, info.FullName))
+            if (isLink && !PathGuard.IsLinkTargetInside(_basePath, info.FullName))
             {
                 continue;
             }
 
-            if (IsProtected(info.FullName))
+            if (IsProtected(info.FullName, isLink ? PathGuard.RealPath(info.FullName) : Path.Combine(realFolder, info.Name)))
             {
                 continue;
             }
 
-            entries.Add(ToEntry(info, childPath));
+            entries.Add(ToEntry(info, PathGuard.Combine(normalized, info.Name)));
         }
 
         var sorted = entries
@@ -92,7 +107,7 @@ public sealed class LocalStorageProvider : IStorageProvider, IPermissionStorage,
         return Task.FromResult<StorageEntry?>(null);
     }
 
-    public Task<Stream> OpenReadAsync(string relativePath, CancellationToken cancellationToken = default)
+    public Task<Stream> OpenReadAsync(string relativePath, long start, CancellationToken cancellationToken = default)
     {
         var normalized = PathGuard.Normalize(relativePath);
         var fullPath = Resolve(normalized);
@@ -105,7 +120,7 @@ public sealed class LocalStorageProvider : IStorageProvider, IPermissionStorage,
         Stream stream = new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.Read,
             bufferSize: 64 * 1024, useAsync: true);
 
-        return Task.FromResult(stream);
+        return stream.StartAtAsync(start, cancellationToken);
     }
 
     // ---------------------------------------------------------------- Schreibend
@@ -351,8 +366,8 @@ public sealed class LocalStorageProvider : IStorageProvider, IPermissionStorage,
             throw StorageException.InvalidPath(PathGuard.Normalize(relativePath));
         }
 
-        // Das eigene Datenverzeichnis verhält sich, als gäbe es es nicht.
-        if (IsProtected(fullPath))
+        // Das eigene Datenverzeichnis verhält sich, als gäbe es es nicht - auch hinter einem Link.
+        if (_protectedPaths.Length > 0 && IsProtected(fullPath, PathGuard.RealPath(fullPath)))
         {
             throw StorageException.NotFound(PathGuard.Normalize(relativePath));
         }
@@ -360,21 +375,27 @@ public sealed class LocalStorageProvider : IStorageProvider, IPermissionStorage,
         return fullPath;
     }
 
-    private bool IsProtected(string fullPath)
-        => _protectedPath is not null && PathGuard.IsInside(_protectedPath, fullPath);
+    /// <param name="realPath">Der Ort ohne Links; null, wenn er sich nicht klären ließ - dann lieber nicht ausliefern.</param>
+    private bool IsProtected(string fullPath, string? realPath) => Array.Exists(
+        _protectedPaths,
+        directory => realPath is null || PathGuard.IsInside(directory, fullPath) || PathGuard.IsInside(directory, realPath));
 
     private static StorageEntry ToEntry(FileSystemInfo info, string relativePath)
     {
-        var isDirectory = info is DirectoryInfo;
-        var size = info is FileInfo file ? file.Length : 0;
+        var isLink = info.Attributes.HasFlag(FileAttributes.ReparsePoint) && info.LinkTarget is not null;
+
+        // Ausgeliefert wird die Datei hinter dem Link, also zählen auch deren Größe und Stand: die des Links sind die seines Textes.
+        var shown = isLink && info is FileInfo && info.ResolveLinkTarget(returnFinalTarget: true) is FileInfo { Exists: true } target
+            ? target
+            : info;
 
         return new StorageEntry(
             info.Name,
             relativePath,
-            isDirectory,
-            size,
-            info.LastWriteTimeUtc,
+            info is DirectoryInfo,
+            shown is FileInfo file ? file.Length : 0,
+            shown.LastWriteTimeUtc,
             info.Name.StartsWith('.'),
-            info.LinkTarget is not null);
+            isLink);
     }
 }
