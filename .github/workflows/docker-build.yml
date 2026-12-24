@@ -106,6 +106,7 @@ jobs:
           node files.mjs --base http://localhost:2223 --storage "$STORAGE" --shots "$SHOTS"
           wait $PAGES
           node pitfalls.mjs --base http://localhost:2223 --storage "$STORAGE" --shots "$SHOTS"
+          node devices.mjs --base http://localhost:2223 --shots "$SHOTS"
 
       - name: Testergebnis sichern
         if: always()

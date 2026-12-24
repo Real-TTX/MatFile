@@ -56,6 +56,7 @@ and a user management that decides who may see and change what.
 - **Administration area**: users, roles, storage locations, system settings, activity log
 - Account lockout and a **rate limit** on sign-in attempts, forced password change
 - Sessions survive a container restart, **activity log** across all actions
+- **Apps on other devices** sign in through the browser with a key of their own, which you can disconnect at any time
 
 ## Screenshots
 
@@ -229,6 +230,7 @@ token even for reading, so a build of your own needs `NUGET_AUTH_TOKEN` in the e
 | `PUID` / `PGID` | – | Optional: run as an unprivileged user |
 | `MATFILE_ADMIN_PASSWORD` | `admin` | Initial password for `admin` on first start |
 | `TZ` | `Europe/Berlin` | Time zone |
+| `MAT_PUBLIC_URL` | – | Optional: the address people open (`https://files.example.com`), for the page an app opens to connect a device. Without it the address of the request counts |
 | `MAT_API_KEY` | – | Optional: the key for the platform API (`X-Api-Key` on `/api/state`, `/api/configure`, `/api/actions`). Without it only a token of MatIdentity is accepted there. Mattiverse sets it |
 | `MATIDENTITY_AUTHORITY` | – | Optional: the address of MatIdentity (`https://id.example.com`). Set = sign-in through MatIdentity |
 | `MATIDENTITY_CLIENT_ID` | `matfile` | The client of MatFile in MatIdentity |
@@ -247,6 +249,9 @@ attempts until lockout, lockout duration, sign-in attempts per minute, maximum u
 `/data/config/matfile.json`; minimum length and lockout take effect immediately, cookie,
 session lifetime and rate limit after a container restart.
 
+Sign in with your **e-mail address or username**. The address works as soon as an account has one that no other
+active account uses.
+
 The interface starts in English; the user menu at the bottom left switches to German – the
 choice stays with the user account.
 
@@ -263,6 +268,18 @@ choice stays with the user account.
 
 OS-level mounts (NFS, or SMB as an alternative) need `cap_add: [SYS_ADMIN]`; the in-process
 providers for SMB, SFTP, FTP and WebDAV work without extra privileges.
+
+## Apps on other devices
+
+Programs such as MatDrive for iPhone and iPad talk to MatFile through a fixed interface under `/api/apps/v1`
+([`docs/APPS-API.md`](docs/APPS-API.md)). Nobody types a password into them: the app shows a code and opens MatFile in the
+browser, you sign in as always and allow the device. *Devices* in the user menu lists what is connected, when it was last
+used, and disconnects it.
+
+- A device has the rights of its person, read anew at every request.
+- It ends when you disconnect it, when the account is switched off or deleted, and when a new password is set.
+- Behind a reverse proxy MatFile needs the public address for the page it opens: the proxy passes `X-Forwarded-Proto` and
+  the host on, or `MAT_PUBLIC_URL` names it.
 
 ## Mat platform: API and sign-in through MatIdentity
 

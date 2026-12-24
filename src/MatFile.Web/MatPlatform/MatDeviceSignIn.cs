@@ -270,7 +270,7 @@ public sealed class MatDeviceRequests(MatDeviceSignInOptions options, TimeProvid
 /// <summary>
 /// The sign-in of a device in the browser (RFC 8628 in short; docs/PLATFORM.md "Devices"): the program shows a code and opens <see cref="MatDeviceStart.VerificationUrl"/>,
 /// the person signs in there as always (a password, a second factor, MatIdentity), compares the code and allows the device; the program, polling with its secret, gets a
-/// key once. The key acts as the person with the roles they have at each request (<see cref="IMatDeviceStore.AccountAsync"/>).
+/// key once. The words of the answers are those of the RFC (<c>code</c>), so MatDesktop's <c>MatDeviceClient</c> and MatKit's <c>DeviceSignIn</c> both understand them. The key acts as the person with the roles they have at each request (<see cref="IMatDeviceStore.AccountAsync"/>).
 /// </summary>
 public sealed class MatDeviceSignIn(MatDeviceRequests requests, IMatDeviceStore store, MatDeviceSignInOptions options, TimeProvider clock, ILogger<MatDeviceSignIn> logger)
 {
@@ -427,10 +427,10 @@ public static class MatDeviceSignInExtensions
             var german = options.IsGerman(http);
             return poll.State switch
             {
-                MatDevicePollState.Pending => Results.Json(new { status = "pending" }, Json, statusCode: StatusCodes.Status202Accepted),
-                MatDevicePollState.Done => Results.Json(new { status = "done", token = poll.Token, accountName = poll.Account!.Name, email = poll.Account.Email }, Json),
-                MatDevicePollState.Refused => Answer(StatusCodes.Status403Forbidden, "refused", german ? "Die Verbindung wurde abgelehnt." : "The connection was refused."),
-                _ => Answer(StatusCodes.Status410Gone, "expired", german ? "Der Code gilt nicht mehr. Bitte noch einmal verbinden." : "The code is no longer valid. Please connect again."),
+                MatDevicePollState.Pending => Results.Json(new { code = "authorization_pending" }, Json, statusCode: StatusCodes.Status202Accepted),
+                MatDevicePollState.Done => Results.Json(new { token = poll.Token, accountName = poll.Account!.Name, email = poll.Account.Email }, Json),
+                MatDevicePollState.Refused => Answer(StatusCodes.Status403Forbidden, "access_denied", german ? "Die Verbindung wurde abgelehnt." : "The connection was refused."),
+                _ => Answer(StatusCodes.Status410Gone, "expired_token", german ? "Der Code gilt nicht mehr. Bitte noch einmal verbinden." : "The code is no longer valid. Please connect again."),
             };
         }).AllowAnonymous().DisableAntiforgery().RequireRateLimiting(PollLimit);
 
@@ -504,8 +504,8 @@ public static class MatDeviceSignInExtensions
     private static IResult BadBody(HttpContext http, MatDeviceSignInOptions options)
         => Answer(StatusCodes.Status400BadRequest, null, options.IsGerman(http) ? "Die Anfrage ist unvollständig." : "The request is incomplete.");
 
-    internal static IResult Answer(int statusCode, string? status, string message)
-        => status is null ? Results.Json(new { message }, Json, statusCode: statusCode) : Results.Json(new { status, message }, Json, statusCode: statusCode);
+    internal static IResult Answer(int statusCode, string? code, string message)
+        => code is null ? Results.Json(new { message }, Json, statusCode: statusCode) : Results.Json(new { code, message }, Json, statusCode: statusCode);
 }
 
 /// <summary>
