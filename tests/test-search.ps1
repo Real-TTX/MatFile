@@ -41,14 +41,15 @@ function Paths($snapshot) {
 }
 
 # --- Testdaten ------------------------------------------------------------
-docker exec $Container sh -c @"
+# Ohne die Windows-Zeilenenden: sonst hinge an jedem Dateinamen ein unsichtbares Zeichen.
+docker exec $Container sh -c (@"
 rm -rf $WorkDir && mkdir -p $WorkDir/eins/zwei/drei $WorkDir/.geheim $WorkDir/eins/Zebrastreifen
 printf 'Der Suchbegriff Zebra steht mitten in dieser Zeile und danach kommt noch mehr\n' > $WorkDir/eins/zwei/drei/notiz.txt
 printf 'nichts besonderes\n' > $WorkDir/eins/liesmich.md
 printf 'Zebra' > $WorkDir/zebra-datei.txt
 printf 'Zebra im Versteckten\n' > $WorkDir/.geheim/geheim.txt
 head -c 4096 /dev/urandom > $WorkDir/eins/binaer.dat
-"@ | Out-Null
+"@ -replace "`r") | Out-Null
 Add-Result "Testdaten angelegt" ($LASTEXITCODE -eq 0) $WorkDir
 
 # --- Anmeldung und Speicherort -------------------------------------------

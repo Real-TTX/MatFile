@@ -23,7 +23,8 @@ function Api([string]$method, [string]$url, $session, $body) {
 }
 
 # --- Testdaten im Container ----------------------------------------------
-docker exec $Container sh -c @"
+# Ohne die Windows-Zeilenenden: sonst hinge an jedem Dateinamen ein unsichtbares Zeichen.
+docker exec $Container sh -c (@"
 rm -rf $WorkDir && mkdir -p $WorkDir/Unterordner
 head -c 2048 /dev/urandom > $WorkDir/bild.png
 head -c 4096 /dev/urandom > $WorkDir/clip.mp4
@@ -31,7 +32,7 @@ head -c 512 /dev/urandom > $WorkDir/daten.bin
 printf 'Zeile eins\nZeile zwei\n' > $WorkDir/notiz.txt
 printf '<script>alert(1)</script>' > $WorkDir/seite.html
 head -c 600000 /dev/zero | tr '\0' 'a' > $WorkDir/gross.txt
-"@ | Out-Null
+"@ -replace "`r") | Out-Null
 Add-Result "Testdaten angelegt" ($LASTEXITCODE -eq 0) $WorkDir
 
 # --- Anmeldung und Root ---------------------------------------------------
