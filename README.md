@@ -230,6 +230,7 @@ token even for reading, so a build of your own needs `NUGET_AUTH_TOKEN` in the e
 | `PUID` / `PGID` | – | Optional: run as an unprivileged user |
 | `MATFILE_ADMIN_PASSWORD` | `admin` | Initial password for `admin` on first start |
 | `TZ` | `Europe/Berlin` | Time zone |
+| `MATFILE_TRUSTED_PROXIES` | – | Optional: addresses or networks of a reverse proxy **outside** your own network (`203.0.113.7, 198.51.100.0/24`). A proxy on the same machine or in a private network is trusted anyway; what anybody else says in `X-Forwarded-For` and `X-Forwarded-Proto` is ignored |
 | `MAT_PUBLIC_URL` | – | Optional: the address people open (`https://files.example.com`), for the page an app opens to connect a device. Without it the address of the request counts |
 | `MAT_API_KEY` | – | Optional: the key for the platform API (`X-Api-Key` on `/api/state`, `/api/configure`, `/api/actions`). Without it only a token of MatIdentity is accepted there. Mattiverse sets it |
 | `MATIDENTITY_AUTHORITY` | – | Optional: the address of MatIdentity (`https://id.example.com`). Set = sign-in through MatIdentity |

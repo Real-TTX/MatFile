@@ -204,7 +204,8 @@ public sealed class AuthService
     /// MatIdentity hat eine Person abgemeldet (Back-Channel-Logout). <paramref name="identitySessionId"/> gesetzt: nur die Sitzungen, die mit
     /// dieser Sitzung bei MatIdentity begannen; sonst jede Sitzung des Kontos, das mit <paramref name="subject"/> verknüpft ist. Eine unbekannte
     /// Sitzung oder Person beendet nichts (kein Fehler). Die nächste Anfrage einer beendeten Sitzung ist abgemeldet (<see cref="ValidatePrincipalAsync"/>).
-    /// Antwortet mit der Zahl der beendeten Sitzungen.
+    /// Ohne Sitzung ist die ganze Person gemeint (gesperrt, Zugang oder Rolle geändert): dann enden auch ihre Geräte - auch wenn gerade keine
+    /// Sitzung offen ist. Antwortet mit der Zahl der beendeten Sitzungen.
     /// </summary>
     public async Task<int> EndIdentitySessionsAsync(string? subject, string? identitySessionId, CancellationToken cancellationToken = default)
     {
@@ -241,6 +242,15 @@ public sealed class AuthService
         }
 
         await _db.SaveChangesAsync(cancellationToken);
+
+        if (string.IsNullOrEmpty(identitySessionId))
+        {
+            foreach (var userId in await _db.User.Where(u => u.ExternalSubject == subject).Select(u => u.Id).ToListAsync(cancellationToken))
+            {
+                await _devices.EndAllAsync(userId, cancellationToken);
+            }
+        }
+
         _logger.LogInformation(
             "MatIdentity hat {Count} Sitzung(en) beendet (sub {Subject}, sid {SessionId})", sessions.Count, subject, identitySessionId);
         return sessions.Count;

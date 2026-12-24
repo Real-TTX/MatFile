@@ -212,16 +212,21 @@ static string ClientKey(HttpContext context)
     => context.Connection.RemoteIpAddress?.ToString() ?? "unbekannt";
 
 // MatFile läuft typischerweise hinter einem Reverse-Proxy des NAS.
+var proxies = TrustedProxies.Parse(builder.Configuration[TrustedProxies.Variable]);
 builder.Services.Configure<ForwardedHeadersOptions>(options =>
 {
     options.ForwardedHeaders = ForwardedHeaders.XForwardedFor | ForwardedHeaders.XForwardedProto;
-    options.KnownIPNetworks.Clear();
-    options.KnownProxies.Clear();
+    proxies.ApplyTo(options);
 });
 
 var app = builder.Build();
 
 app.UseForwardedHeaders();
+
+if (proxies.Unreadable.Count > 0)
+{
+    app.Logger.LogWarning("{Variable}: weder Adresse noch Netz: {Entries}", TrustedProxies.Variable, string.Join(", ", proxies.Unreadable));
+}
 
 if (!app.Environment.IsDevelopment())
 {

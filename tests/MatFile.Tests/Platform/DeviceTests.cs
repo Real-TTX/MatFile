@@ -71,6 +71,18 @@ public sealed partial class DeviceTests(MatFileFactory site) : IClassFixture<Mat
         Assert.Equal(HttpStatusCode.Redirect, changed.StatusCode);
         Assert.False(await site.DeviceWorksAsync(key));
 
+        // Ein neues Kennwort am eigenen Konto in der Verwaltung: es bleibt nur die Sitzung, aus der heraus es geschieht.
+        var boss = SignIn.AddUser(site, "device-boss", Password, null, DbSeeder.AdministratorRole);
+        var other = await site.SignedInAsync(boss);
+        var own = await site.SignedInAsync(boss);
+        key = await site.DeviceKeyAsync(boss);
+        var saved = await own.PostPageAsync($"/Admin/Users/Edit?id={boss}",
+            [("Username", "device-boss"), ("DisplayName", "Boss"), ("IsActive", "true"), ("Password", "Neu-1234567"), ("RoleIds", $"{site.RoleId(DbSeeder.AdministratorRole)}")]);
+        Assert.Equal("/Admin/Users", SignIn.Path(saved));
+        Assert.False(await site.DeviceWorksAsync(key));
+        Assert.Equal(HttpStatusCode.OK, (await own.GetAsync("/")).StatusCode);
+        Assert.Equal(HttpStatusCode.Redirect, (await other.GetAsync("/")).StatusCode);
+
         // Gesperrt und wieder freigegeben: das Gerät kommt nicht von selbst zurück.
         key = await site.DeviceKeyAsync(bert);
         Assert.True((await SaveAsync(bert, "device-bert", false, null, role, admin)).Success);
@@ -96,6 +108,27 @@ public sealed partial class DeviceTests(MatFileFactory site) : IClassFixture<Mat
         var poll = await site.Browser().PostAsJsonAsync(MatDeviceSignIn.Root + "/poll", new { deviceCode = start.DeviceCode });
         Assert.Equal(HttpStatusCode.Gone, poll.StatusCode);
         Assert.False(site.Db(db => db.UserDevice.Any(d => d.UserId == cleo)));
+    }
+
+    [Fact]
+    public async Task Nobody_takes_the_address_another_account_signs_in_with()
+    {
+        var role = site.RoleId(DbSeeder.UserRole);
+        var admin = site.AdminId();
+        SignIn.AddUser(site, "device-gina", Password, "gina@example.com", DbSeeder.UserRole);
+        var hugo = SignIn.AddUser(site, "hugo@example.com", Password, null, DbSeeder.UserRole);
+
+        async Task<SaveResult> AsAsync(long? id, string username, string? email) => await site.UseAsync<UserService, SaveResult>(
+            s => s.SaveAsync(id, username, username, email, true, id is null ? "Neu-1234567" : null, false, [role], admin));
+
+        Assert.Equal("Email", (await AsAsync(null, "device-ida", "Gina@Example.com")).Field);
+        Assert.Equal("Email", (await AsAsync(null, "device-ida", "hugo@example.com")).Field);
+        Assert.Equal("Username", (await AsAsync(null, "gina@example.com", null)).Field);
+        Assert.True((await AsAsync(hugo, "hugo@example.com", "hugo@example.com")).Success);
+
+        // Zwei Konten, die schon dieselbe Adresse haben, bleiben bearbeitbar.
+        var twin = SignIn.AddUser(site, "device-twin", Password, "gina@example.com", DbSeeder.UserRole);
+        Assert.True((await AsAsync(twin, "device-twin", "gina@example.com")).Success);
     }
 
     [Fact]

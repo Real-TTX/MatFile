@@ -153,6 +153,7 @@
   <data name="User.Unlocked"><value>Das Konto wurde entsperrt.</value></data>
   <data name="User.Error.UsernameRequired"><value>Bitte einen Benutzernamen eingeben.</value></data>
   <data name="User.Error.UsernameTaken"><value>Dieser Benutzername ist bereits vergeben.</value></data>
+  <data name="User.Error.EmailTaken"><value>Diese E-Mail-Adresse hat schon ein anderes Konto.</value></data>
   <data name="User.Error.EmailInvalid"><value>Bitte eine gültige E-Mail-Adresse eingeben.</value></data>
   <data name="User.Error.PasswordRequired"><value>Für einen neuen Benutzer wird ein Kennwort benötigt.</value></data>
   <data name="User.Error.SelfDelete"><value>Das eigene Konto kann nicht gelöscht werden.</value></data>

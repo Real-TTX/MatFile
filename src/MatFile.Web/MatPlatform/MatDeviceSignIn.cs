@@ -1,6 +1,8 @@
 // MatPlatform 2.8.0 – a copy from MatDesign, do not edit here
 using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
+using System.Net;
+using System.Net.Sockets;
 using System.Security.Claims;
 using System.Security.Cryptography;
 using System.Text;
@@ -11,6 +13,7 @@ using Microsoft.AspNetCore.Antiforgery;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.AspNetCore.Routing;
 using Microsoft.Extensions.DependencyInjection;
@@ -147,27 +150,46 @@ public sealed class MatDeviceRequests(MatDeviceSignInOptions options, TimeProvid
     private readonly Lock _lock = new();
     private readonly Dictionary<string, Entry> _waiting = [];
 
+    // how often all devices of a person were ended (see Forget)
+    private readonly Dictionary<string, int> _ended = [];
+
     private sealed class Entry
     {
         public required MatDeviceRequest Request { get; init; }
 
         public required DateTimeOffset Expires { get; init; }
 
+        /// <summary>The address it counts for (<see cref="Neighbours"/>).</summary>
+        public required string Neighbours { get; init; }
+
         /// <summary>Who decided; <c>null</c> while it waits.</summary>
         public string? UserId { get; set; }
 
         public bool Allowed { get; set; }
+
+        /// <summary><see cref="Mark"/> of the person when they decided.</summary>
+        public int Mark { get; set; }
     }
 
-    /// <summary>A new request with its secret; <c>null</c> when too many wait.</summary>
+    /// <summary>
+    /// A new request with its secret; <c>null</c> when too many wait from this address. When all places are taken, the address with the most waiting devices gives its
+    /// oldest one: a stranger who fills the places drives out their own.
+    /// </summary>
     internal (string DeviceCode, MatDeviceRequest Request)? Add(string client, string deviceName, string? address)
     {
         lock (_lock)
         {
             Purge();
-            if (_waiting.Count >= MaxWaiting || _waiting.Values.Count(e => e.Request.Address == address) >= MaxPerAddress)
+            var neighbours = Neighbours(address);
+            if (_waiting.Values.Count(e => e.Neighbours == neighbours) >= MaxPerAddress)
             {
                 return null;
+            }
+
+            if (_waiting.Count >= MaxWaiting)
+            {
+                var crowd = _waiting.GroupBy(e => e.Value.Neighbours).OrderByDescending(g => g.Count()).ThenBy(g => g.Min(e => e.Value.Expires)).First();
+                _waiting.Remove(crowd.MinBy(e => e.Value.Expires).Key);
             }
 
             string code;
@@ -179,7 +201,7 @@ public sealed class MatDeviceRequests(MatDeviceSignInOptions options, TimeProvid
 
             var secret = MatDeviceSignIn.NewSecret();
             var request = new MatDeviceRequest(code, client, deviceName, address);
-            _waiting[MatDeviceSignIn.Hash(secret)] = new Entry { Request = request, Expires = clock.GetUtcNow() + options.Lifetime };
+            _waiting[MatDeviceSignIn.Hash(secret)] = new Entry { Request = request, Neighbours = neighbours, Expires = clock.GetUtcNow() + options.Lifetime };
             return (secret, request);
         }
     }
@@ -193,27 +215,40 @@ public sealed class MatDeviceRequests(MatDeviceSignInOptions options, TimeProvid
         }
     }
 
-    internal MatDeviceRequest? Decide(string? userCode, string userId, bool allow)
+    /// <summary>
+    /// Which life of the person's devices this is. Whoever acts for a person takes it first and shows it at the end: a request that began before all their devices were
+    /// ended (a new password) changes nothing any more, however long it was held open.
+    /// </summary>
+    internal int Mark(string userId)
     {
         lock (_lock)
         {
-            if (Waiting(userCode) is not { } entry)
+            return _ended.GetValueOrDefault(userId);
+        }
+    }
+
+    internal MatDeviceRequest? Decide(string? userCode, string userId, bool allow, int mark)
+    {
+        lock (_lock)
+        {
+            if (Waiting(userCode) is not { } entry || _ended.GetValueOrDefault(userId) != mark)
             {
                 return null;
             }
 
             entry.UserId = userId;
             entry.Allowed = allow;
+            entry.Mark = mark;
             return entry.Request;
         }
     }
 
     /// <summary>What the device with this secret gets; a decision is handed out once, so two polls at the same moment cannot both get a key.</summary>
-    internal (MatDevicePollState State, string? UserId, MatDeviceRequest? Request) Take(string? deviceCode)
+    internal (MatDevicePollState State, string? UserId, MatDeviceRequest? Request, int Mark) Take(string? deviceCode)
     {
         if (string.IsNullOrEmpty(deviceCode) || deviceCode.Length > 200)
         {
-            return (MatDevicePollState.Expired, null, null);
+            return (MatDevicePollState.Expired, null, null, 0);
         }
 
         lock (_lock)
@@ -222,32 +257,46 @@ public sealed class MatDeviceRequests(MatDeviceSignInOptions options, TimeProvid
             var hash = MatDeviceSignIn.Hash(deviceCode);
             if (!_waiting.TryGetValue(hash, out var entry))
             {
-                return (MatDevicePollState.Expired, null, null);
+                return (MatDevicePollState.Expired, null, null, 0);
             }
 
             if (entry.UserId is null)
             {
-                return (MatDevicePollState.Pending, null, null);
+                return (MatDevicePollState.Pending, null, null, 0);
             }
 
             _waiting.Remove(hash);
-            return entry.Allowed ? (MatDevicePollState.Done, entry.UserId, entry.Request) : (MatDevicePollState.Refused, null, null);
+            return entry.Allowed ? (MatDevicePollState.Done, entry.UserId, entry.Request, entry.Mark) : (MatDevicePollState.Refused, null, null, 0);
         }
     }
 
     /// <summary>
-    /// Forgets what this person allowed and no device has fetched yet. An app that ends all devices of a person (somebody set a new password) calls it too, or a device
-    /// allowed a moment before would still get its key.
+    /// Forgets what this person allowed and no device has fetched yet, and what is being allowed right now. An app that ends all devices of a person (somebody set a new
+    /// password) calls it <b>before</b> it removes them, or a device allowed a moment before would still get its key.
     /// </summary>
     public void Forget(string userId)
     {
         lock (_lock)
         {
+            _ended[userId] = _ended.GetValueOrDefault(userId) + 1;
             foreach (var hash in _waiting.Where(e => e.Value.UserId == userId).Select(e => e.Key).ToList())
             {
                 _waiting.Remove(hash);
             }
         }
+    }
+
+    /// <summary>Who counts as one address: an IPv4 address, or the /64 a provider gives to one customer.</summary>
+    internal static string Neighbours(string? address)
+    {
+        if (!IPAddress.TryParse(address, out var ip))
+        {
+            return "unknown";
+        }
+
+        return ip.IsIPv4MappedToIPv6 || ip.AddressFamily != AddressFamily.InterNetworkV6
+            ? ip.MapToIPv4().ToString()
+            : Convert.ToHexStringLower(ip.GetAddressBytes().AsSpan(0, 8));
     }
 
     private Entry? Waiting(string? userCode)
@@ -297,7 +346,7 @@ public sealed class MatDeviceSignIn(MatDeviceRequests requests, IMatDeviceStore 
 
     public async Task<MatDevicePoll> PollAsync(string? deviceCode, string? address, CancellationToken ct = default)
     {
-        var (state, userId, request) = requests.Take(deviceCode);
+        var (state, userId, request, mark) = requests.Take(deviceCode);
         if (state != MatDevicePollState.Done)
         {
             return new MatDevicePoll(state);
@@ -311,6 +360,17 @@ public sealed class MatDeviceSignIn(MatDeviceRequests requests, IMatDeviceStore 
         var now = clock.GetUtcNow();
         var key = KeyPrefix + NewSecret();
         await store.AddAsync(new MatDevice(string.Empty, account.UserId, request!.Client, request.DeviceName, now, now, address), Hash(key), ct);
+        if (requests.Mark(userId!) != mark)
+        {
+            // all devices of this person ended while this one came in
+            if (await store.FindAsync(Hash(key), CancellationToken.None) is { } late)
+            {
+                await store.RemoveAsync(late.UserId, late.Id, CancellationToken.None);
+            }
+
+            return new MatDevicePoll(MatDevicePollState.Expired);
+        }
+
         logger.LogInformation("{Client} on {Device} was connected to the account {UserId}", request.Client, request.DeviceName, account.UserId);
         return new MatDevicePoll(MatDevicePollState.Done, key, account);
     }
@@ -318,15 +378,19 @@ public sealed class MatDeviceSignIn(MatDeviceRequests requests, IMatDeviceStore 
     /// <summary>The device that waits under this code.</summary>
     public MatDeviceRequest? Find(string? userCode) => requests.Find(userCode);
 
+    /// <summary>What <see cref="DecideAsync"/> wants to see again: taken before anything of the request is waited for.</summary>
+    public int Mark(string userId) => requests.Mark(userId);
+
     /// <summary>The person allows or refuses the device that shows this code, for their own account.</summary>
-    public async Task<MatDeviceDecision> DecideAsync(string userId, string? userCode, bool allow, CancellationToken ct = default)
+    /// <param name="mark"><see cref="Mark"/> from the beginning of the request; when all devices of the person were ended since, nothing is allowed.</param>
+    public async Task<MatDeviceDecision> DecideAsync(string userId, string? userCode, bool allow, int mark, CancellationToken ct = default)
     {
         if (allow && (await store.ListAsync(userId, ct)).Count >= options.MaxPerPerson)
         {
             return requests.Find(userCode) is null ? MatDeviceDecision.Unknown : MatDeviceDecision.TooMany;
         }
 
-        return requests.Decide(userCode, userId, allow) is null ? MatDeviceDecision.Unknown : allow ? MatDeviceDecision.Allowed : MatDeviceDecision.Refused;
+        return requests.Decide(userCode, userId, allow, mark) is null ? MatDeviceDecision.Unknown : allow ? MatDeviceDecision.Allowed : MatDeviceDecision.Refused;
     }
 
     internal static string NewSecret() => Convert.ToBase64String(RandomNumberGenerator.GetBytes(32)).TrimEnd('=').Replace('+', '-').Replace('/', '_');
@@ -356,6 +420,9 @@ public sealed class MatDeviceSignIn(MatDeviceRequests requests, IMatDeviceStore 
 public static class MatDeviceSignInExtensions
 {
     internal const string StartLimit = "matplatform-device-start", PollLimit = "matplatform-device-poll";
+
+    /// <summary>The most bytes of a body: anybody may send one to <c>start</c> and <c>poll</c>, and to the form before its sign-in is checked.</summary>
+    internal const int MaxBody = 4 * 1024, MaxForm = 16 * 1024;
 
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
 
@@ -388,7 +455,7 @@ public static class MatDeviceSignInExtensions
     }
 
     private static void Limit(RateLimiterOptions limiter, string policy, int permits)
-        => limiter.AddPolicy(policy, http => RateLimitPartition.GetFixedWindowLimiter(http.Connection.RemoteIpAddress?.ToString() ?? "unknown",
+        => limiter.AddPolicy(policy, http => RateLimitPartition.GetFixedWindowLimiter(MatDeviceRequests.Neighbours(http.Connection.RemoteIpAddress?.ToString()),
             _ => new FixedWindowRateLimiterOptions { PermitLimit = permits, Window = TimeSpan.FromMinutes(1), QueueLimit = 0 }));
 
     /// <summary>The device a request came from (<c>null</c>: it came with a browser's session), for the activity log.</summary>
@@ -446,9 +513,22 @@ public static class MatDeviceSignInExtensions
         device.MapPost("/form", async (HttpContext http, MatDeviceSignIn devices, IMatDeviceStore store, MatDeviceSignInOptions options, IAntiforgery antiforgery) =>
         {
             var page = http.Request.PathBase + options.PagePath;
-            var form = http.Request.HasFormContentType ? await http.Request.ReadFormAsync(http.RequestAborted) : FormCollection.Empty;
+            var userId = http.MatDevice() is null && http.User.Identity?.IsAuthenticated == true ? options.UserId(http.User) : null;
+
+            // before the body: whoever sends it decides how long that takes
+            var mark = string.IsNullOrEmpty(userId) ? 0 : devices.Mark(userId);
+            IFormCollection form;
+            try
+            {
+                form = http.Request.HasFormContentType ? await http.Request.ReadFormAsync(http.RequestAborted) : FormCollection.Empty;
+            }
+            catch (Exception ex) when (ex is BadHttpRequestException or InvalidDataException)
+            {
+                return Results.StatusCode((ex as BadHttpRequestException)?.StatusCode ?? StatusCodes.Status400BadRequest);
+            }
+
             var code = form["code"].ToString();
-            if (http.MatDevice() is not null || http.User.Identity?.IsAuthenticated != true || options.UserId(http.User) is not { Length: > 0 } userId)
+            if (string.IsNullOrEmpty(userId))
             {
                 // the session ended meanwhile: the page asks for the sign-in and comes back with the code
                 return Results.Redirect(code.Length == 0 ? page : $"{page}?code={Uri.EscapeDataString(code)}");
@@ -465,7 +545,7 @@ public static class MatDeviceSignInExtensions
                     var gone = await store.RemoveAsync(userId, form["id"].ToString(), http.RequestAborted);
                     return Results.Redirect(gone ? $"{page}?result=disconnected" : page.ToString());
                 case "allow" or "refuse":
-                    var decision = await devices.DecideAsync(userId, code, form["do"] == "allow", http.RequestAborted);
+                    var decision = await devices.DecideAsync(userId, code, form["do"] == "allow", mark, http.RequestAborted);
                     return Results.Redirect(decision switch
                     {
                         MatDeviceDecision.Allowed => $"{page}?result=allowed",
@@ -476,7 +556,7 @@ public static class MatDeviceSignInExtensions
                 default:
                     return Results.Redirect(page);
             }
-        }).AllowAnonymous().DisableAntiforgery();
+        }).AllowAnonymous().DisableAntiforgery().WithMetadata(new RequestSizeLimitAttribute(MaxForm));
 
         return app;
     }
@@ -491,7 +571,10 @@ public static class MatDeviceSignInExtensions
     {
         try
         {
-            return http.Request.ContentLength > 4096 ? null : await http.Request.ReadFromJsonAsync<T>(Json, http.RequestAborted);
+            // counted here: a body that comes in chunks does not say how long it is
+            var buffer = new byte[MaxBody + 1];
+            var length = await http.Request.Body.ReadAtLeastAsync(buffer, buffer.Length, throwOnEndOfStream: false, http.RequestAborted);
+            return !http.Request.HasJsonContentType() || length > MaxBody ? null : JsonSerializer.Deserialize<T>(buffer.AsSpan(0, length), Json);
         }
         catch (Exception ex) when (ex is JsonException or InvalidOperationException or BadHttpRequestException)
         {

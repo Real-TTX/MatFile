@@ -153,6 +153,7 @@
   <data name="User.Unlocked"><value>The account was unlocked.</value></data>
   <data name="User.Error.UsernameRequired"><value>Please enter a username.</value></data>
   <data name="User.Error.UsernameTaken"><value>This username is already taken.</value></data>
+  <data name="User.Error.EmailTaken"><value>Another account already uses this email address.</value></data>
   <data name="User.Error.EmailInvalid"><value>Please enter a valid email address.</value></data>
   <data name="User.Error.PasswordRequired"><value>A password is required for a new user.</value></data>
   <data name="User.Error.SelfDelete"><value>You cannot delete your own account.</value></data>

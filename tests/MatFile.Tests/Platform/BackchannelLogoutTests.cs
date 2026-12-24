@@ -52,6 +52,26 @@ public sealed class BackchannelLogoutTests(IdentityFactory site) : IClassFixture
     }
 
     [Fact]
+    public async Task A_token_for_the_whole_person_ends_their_devices_a_token_for_one_session_does_not()
+    {
+        await SignedInBrowserAsync(Person("sub-bc-device", "sid-bc-device"));
+        var userId = site.Db(db => db.User.Single(u => u.ExternalSubject == "sub-bc-device").Id);
+        var key = await site.DeviceKeyAsync(userId);
+
+        await PostAsync(Token("sub-bc-device", "sid-bc-device"));
+        Assert.True(await site.DeviceWorksAsync(key));
+
+        // Gesperrt bei MatIdentity: das gilt auch, wenn hier gerade niemand mehr angemeldet ist.
+        site.Db(db =>
+        {
+            db.UserSession.Where(s => s.UserId == userId).ToList().ForEach(s => s.IsRevoked = true);
+            return db.SaveChanges();
+        });
+        Assert.Equal(HttpStatusCode.OK, (await PostAsync(Token("sub-bc-device", null))).StatusCode);
+        Assert.False(await site.DeviceWorksAsync(key));
+    }
+
+    [Fact]
     public async Task An_unknown_subject_or_session_ends_nothing_and_is_no_error()
     {
         var browser = await SignedInBrowserAsync(Person("sub-bc-known", "sid-bc-known"));

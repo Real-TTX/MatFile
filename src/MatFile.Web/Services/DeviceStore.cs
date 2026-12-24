@@ -8,7 +8,8 @@ namespace MatFile.Web.Services;
 
 /// <summary>
 /// Beendet alle Geräte einer Person - dort, wo auch ihre Sitzungen enden: Konto gesperrt, neues Kennwort. Ein Gerät, das gerade erst erlaubt
-/// wurde und seinen Schlüssel noch nicht abgeholt hat, bekommt dann keinen mehr.
+/// wurde und seinen Schlüssel noch nicht abgeholt hat, bekommt dann keinen mehr. Immer erst die Sitzungen beenden, dann die Geräte: eine alte
+/// Sitzung könnte sonst dazwischen noch eines erlauben.
 /// </summary>
 public sealed class DeviceRevocation(MatFileDbContext db, MatDeviceRequests requests)
 {

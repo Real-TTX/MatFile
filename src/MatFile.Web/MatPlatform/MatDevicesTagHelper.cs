@@ -36,6 +36,13 @@ public sealed class MatDevicesTagHelper(MatDeviceSignIn devices, IMatDeviceStore
             return;
         }
 
+        // Nobody else shows this page in a frame, not even another port of the same host: a click meant for something else would allow a device.
+        // MAT_FRAME_ANCESTORS adds its origins to this at the end (MatFrameAncestors).
+        if (!http.Response.HasStarted)
+        {
+            http.Response.Headers.ContentSecurityPolicy = MatFrameAncestors.Apply(http.Response.Headers.ContentSecurityPolicy.ToString(), []);
+        }
+
         var tokens = antiforgery.GetAndStoreTokens(http);
         var html = new Render(options, options.IsGerman(http), http.Request.PathBase, tokens.FormFieldName, tokens.RequestToken ?? string.Empty);
         var code = http.Request.Query["code"].ToString();

@@ -1,6 +1,7 @@
 using System.Text.Json;
 using MatFile.Web.Controls;
 using MatFile.Web.Data;
+using MatFile.Web.Security;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Localization;
 
@@ -32,6 +33,7 @@ public sealed class UserService
     private readonly PasswordHasher _hasher;
     private readonly MatFileConfigStore _config;
     private readonly DeviceRevocation _devices;
+    private readonly IHttpContextAccessor _http;
     private readonly IStringLocalizer<SharedResource> _text;
     private readonly ILogger<UserService> _logger;
 
@@ -40,6 +42,7 @@ public sealed class UserService
         PasswordHasher hasher,
         MatFileConfigStore config,
         DeviceRevocation devices,
+        IHttpContextAccessor http,
         IStringLocalizer<SharedResource> text,
         ILogger<UserService> logger)
     {
@@ -47,6 +50,7 @@ public sealed class UserService
         _hasher = hasher;
         _config = config;
         _devices = devices;
+        _http = http;
         _text = text;
         _logger = logger;
     }
@@ -404,6 +408,12 @@ public sealed class UserService
             return new SaveResult(false, _text["User.Error.UsernameTaken"]);
         }
 
+        email = string.IsNullOrWhiteSpace(email) ? null : email.Trim();
+        if (await FindClashAsync(id, username, email) is { } clash)
+        {
+            return clash;
+        }
+
         if (!string.IsNullOrEmpty(newPassword) && newPassword.Length < _config.Settings.MinPasswordLength)
         {
             return new SaveResult(false, _text["ChangePassword.TooShort", _config.Settings.MinPasswordLength], Field: "Password");
@@ -445,7 +455,7 @@ public sealed class UserService
 
         user.Username = username;
         user.DisplayName = displayName;
-        user.Email = string.IsNullOrWhiteSpace(email) ? null : email.Trim();
+        user.Email = email;
         user.IsActive = isActive;
 
         if (!string.IsNullOrEmpty(newPassword))
@@ -464,10 +474,11 @@ public sealed class UserService
 
         await UpdateRolesAsync(user, roleIds);
 
-        // Laufende Sitzungen und Geräte enden sofort, wenn das Konto deaktiviert wird oder jemand anders ein neues Kennwort setzt.
-        if (!isActive || (!string.IsNullOrEmpty(newPassword) && user.Id != currentUserId))
+        // Laufende Sitzungen und Geräte enden sofort, wenn das Konto deaktiviert oder ein neues Kennwort gesetzt wird.
+        // Am eigenen Konto bleibt nur die Sitzung, aus der heraus es geschieht.
+        if (!isActive || !string.IsNullOrEmpty(newPassword))
         {
-            await RevokeSessionsAsync(user.Id);
+            await RevokeSessionsAsync(user.Id, user.Id == currentUserId ? _http.HttpContext?.User.GetSessionToken() : null);
         }
 
         return new SaveResult(true, null, user.Id);
@@ -538,18 +549,38 @@ public sealed class UserService
         await _db.SaveChangesAsync();
     }
 
-    private async Task RevokeSessionsAsync(long userId)
+    /// <summary>
+    /// Mit Benutzername und E-Mail-Adresse meldet man sich an: was ein anderes Konto schon hat, sperrte dieses aus. Bestehende Doppelte lassen sich
+    /// weiter bearbeiten, solange sich an ihnen nichts ändert.
+    /// </summary>
+    private async Task<SaveResult?> FindClashAsync(long? id, string username, string? email)
     {
-        await _devices.EndAllAsync(userId);
+        var before = await _db.User.AsNoTracking().Where(u => u.Id == id).Select(u => new { u.Username, u.Email }).FirstOrDefaultAsync();
+        var name = username.ToLowerInvariant();
 
-        var sessions = await _db.UserSession.Where(s => s.UserId == userId && !s.IsRevoked).ToListAsync();
-        if (sessions.Count == 0)
+        if (before?.Username != username && await _db.User.AnyAsync(u => u.Id != id && u.Email != null && u.Email.ToLower() == name))
         {
-            return;
+            return new SaveResult(false, _text["User.Error.UsernameTaken"], Field: "Username");
         }
 
+        if (email is not null && !string.Equals(before?.Email, email, StringComparison.OrdinalIgnoreCase))
+        {
+            var address = email.ToLowerInvariant();
+            if (await _db.User.AnyAsync(u => u.Id != id && ((u.Email != null && u.Email.ToLower() == address) || u.Username.ToLower() == address)))
+            {
+                return new SaveResult(false, _text["User.Error.EmailTaken"], Field: "Email");
+            }
+        }
+
+        return null;
+    }
+
+    private async Task RevokeSessionsAsync(long userId, Guid? except)
+    {
+        var sessions = await _db.UserSession.Where(s => s.UserId == userId && !s.IsRevoked && s.Token != except).ToListAsync();
         sessions.ForEach(s => s.IsRevoked = true);
         await _db.SaveChangesAsync();
+        await _devices.EndAllAsync(userId);
     }
 
     /// <summary>Die Rechte aller Rollen eines Kontos zusammen.</summary>
