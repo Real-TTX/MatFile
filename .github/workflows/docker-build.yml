@@ -88,25 +88,32 @@ jobs:
           npx playwright-core install --with-deps --only-shell chromium
           popd
 
-          export MATFILE_DATA="$RUNNER_TEMP/matfile" STORAGE="$RUNNER_TEMP/speicher" SHOTS="$RUNNER_TEMP/bilder"
-          mkdir -p "$MATFILE_DATA" "$STORAGE/ansicht/Ordner" "$SHOTS"
+          export STORAGE="$RUNNER_TEMP/speicher" SHOTS="$RUNNER_TEMP/bilder"
+          mkdir -p "$STORAGE/ansicht/Ordner" "$SHOTS"
           echo "Beispiel" | tee "$STORAGE/liesmich.txt" > "$STORAGE/ansicht/liesmich.txt"
 
+          # Zwei Server: einer allein lässt nur zehn Anmeldungen in der Minute zu.
+          trap 'kill $(jobs -p) 2>/dev/null || true' EXIT
           pushd src/MatFile.Web
-          ASPNETCORE_ENVIRONMENT=Development ASPNETCORE_URLS=http://localhost:2223 \
-            dotnet bin/Release/net10.0/MatFile.Web.dll > "$SHOTS/matfile.log" 2>&1 &
-          SERVER=$!
+          for PORT in 2223 2224; do
+            mkdir -p "$RUNNER_TEMP/matfile-$PORT"
+            MATFILE_DATA="$RUNNER_TEMP/matfile-$PORT" ASPNETCORE_ENVIRONMENT=Development ASPNETCORE_URLS=http://localhost:$PORT \
+              dotnet bin/Release/net10.0/MatFile.Web.dll > "$SHOTS/matfile-$PORT.log" 2>&1 &
+          done
           popd
-          trap 'kill $SERVER' EXIT
-          curl --retry 60 --retry-delay 1 --retry-connrefused -fsS http://localhost:2223/healthz
+          for PORT in 2223 2224; do
+            curl --retry 60 --retry-delay 1 --retry-connrefused -fsS http://localhost:$PORT/healthz
+          done
 
           cd tests/ui
           node pages.mjs --base http://localhost:2223 --storage "$STORAGE/ansicht" --shots "$SHOTS" &
           PAGES=$!
+          node devices.mjs --base http://localhost:2224 --shots "$SHOTS" &
+          DEVICES=$!
           node files.mjs --base http://localhost:2223 --storage "$STORAGE" --shots "$SHOTS"
           wait $PAGES
+          wait $DEVICES
           node pitfalls.mjs --base http://localhost:2223 --storage "$STORAGE" --shots "$SHOTS"
-          node devices.mjs --base http://localhost:2223 --shots "$SHOTS"
 
       - name: Testergebnis sichern
         if: always()
