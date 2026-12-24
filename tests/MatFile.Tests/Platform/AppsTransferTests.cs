@@ -65,6 +65,15 @@ public sealed class AppsTransferTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task A_form_without_a_sign_in_stays_small()
+    {
+        using var stranger = _site.CreateClient();
+        var page = await stranger.GetStringAsync("/Login");
+        Assert.Equal(HttpStatusCode.OK, (await SignIn.PostLocalFormAsync(stranger, "/Login", page, password: "falsch")).StatusCode);
+        Assert.Equal(HttpStatusCode.BadRequest, (await SignIn.PostLocalFormAsync(stranger, "/Login", page, password: new string('x', 300_000))).StatusCode);
+    }
+
+    [Fact]
     public async Task A_connection_that_breaks_never_leaves_half_a_file()
     {
         // In einem Zug: nichts bleibt, weder im Ordner noch im Zwischenspeicher.

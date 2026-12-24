@@ -228,6 +228,22 @@ public sealed class IdentityUsersTests(IdentityFactory site) : IClassFixture<Ide
     }
 
     [Fact]
+    public async Task A_new_person_never_gets_the_address_of_another_account_as_name()
+    {
+        SignIn.AddUser(site, "address-owner", "Test-12345", "owner@example.net", DbSeeder.UserRole);
+
+        // Zwei Konten mit dieser Adresse als Name oder Adresse: niemand meldete sich mehr damit an. Ohne Kennwort verknüpft sich das alte nicht.
+        site.Db(db =>
+        {
+            db.User.Single(u => u.Username == "address-owner").PasswordHash = string.Empty;
+            return db.SaveChanges();
+        });
+        await SignInAsync(new MatIdentityPerson("sub-address", null, "Nina", "owner@example.net", null, null, new()));
+
+        Assert.Equal("owner@example.net-2", site.Db(db => db.User.Single(u => u.ExternalSubject == "sub-address").Username));
+    }
+
+    [Fact]
     public async Task The_last_administrator_keeps_the_role()
     {
         // Das einzige Administratorkonto ist mit MatIdentity verknüpft; MatIdentity sagt "user".

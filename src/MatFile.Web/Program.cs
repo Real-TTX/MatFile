@@ -11,6 +11,7 @@ using MatFile.Web.Storage;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.DataProtection;
 using Microsoft.AspNetCore.HttpOverrides;
+using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.WebEncoders;
 using MatPlatform;
@@ -167,6 +168,8 @@ builder.Services.AddRazorPages(options =>
     options.Conventions.AuthorizeFolder("/Admin/Locations", MatFilePolicies.ManageRoots);
     options.Conventions.AuthorizePage("/Admin/Activity", MatFilePolicies.ViewActivityLog);
     options.Conventions.AuthorizePage("/Admin/System", MatFilePolicies.ManageSettings);
+    // Dateien gehen nie über eine Seite: ein Formular ist klein. Ohne Grenze belegte jeder ohne Anmeldung 30 MB Arbeitsspeicher je Anfrage.
+    options.Conventions.ConfigureFilter(new RequestSizeLimitAttribute(256 * 1024));
 })
 .AddViewLocalization()
 .AddDataAnnotationsLocalization(options =>

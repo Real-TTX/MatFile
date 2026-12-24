@@ -270,7 +270,9 @@ public sealed class UserService
         name = name.Length > 56 ? name[..56] : name;
 
         var candidate = name;
-        for (var number = 2; await _db.User.AnyAsync(u => u.Username.ToLower() == candidate.ToLower(), cancellationToken); number++)
+        for (var number = 2;
+            await _db.User.AnyAsync(u => u.Username.ToLower() == candidate.ToLower() || (u.Email != null && u.Email.ToLower() == candidate.ToLower()), cancellationToken);
+            number++)
         {
             candidate = $"{name}-{number}";
         }
