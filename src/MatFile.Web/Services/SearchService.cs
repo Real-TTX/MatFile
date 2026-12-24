@@ -110,6 +110,75 @@ public sealed class SearchService
         return true;
     }
 
+    // ---------------------------------------------------------------- In einem Zug
+
+    /// <summary>So lange wartet eine App höchstens auf ihre Treffer.</summary>
+    private static readonly TimeSpan AtOnceLimit = TimeSpan.FromSeconds(8);
+
+    /// <summary>Wo gesucht wird: ein Speicherort, ab einem Ordner darin.</summary>
+    public record SearchPlace(long RootId, IStorageProvider Provider, string BasePath);
+
+    public record PlacedHit(long RootId, SearchHit Hit);
+
+    /// <summary>
+    /// Suche nach Namen mit einer einzigen Antwort, über mehrere Speicherorte zugleich. <c>IsPartial</c>: die Zeit oder die Zahl der Treffer
+    /// war erschöpft, oder ein Speicherort hat nicht geantwortet - es kann mehr geben.
+    /// </summary>
+    public async Task<(IReadOnlyList<PlacedHit> Hits, bool IsPartial)> FindAsync(
+        long userId, IReadOnlyList<SearchPlace> places, string query, CancellationToken cancellationToken)
+    {
+        var searches = places.Select(place =>
+        {
+            var run = new SearchRun
+            {
+                Id = string.Empty,
+                UserId = userId,
+                RootId = place.RootId,
+                BasePath = place.BasePath,
+                Query = query.Trim()
+            };
+
+            return (Run: run, Task: Task.Run(() => WalkQuietlyAsync(run, place.Provider), CancellationToken.None));
+        }).ToList();
+
+        // Manche Gegenstellen lassen sich beim Verbinden nicht abbrechen. Auf die wartet hier niemand: sie hören von selbst auf.
+        await Task.WhenAny(Task.WhenAll(searches.Select(s => s.Task)), Task.Delay(AtOnceLimit, cancellationToken));
+
+        var hits = new List<PlacedHit>();
+        var isPartial = false;
+
+        foreach (var (run, task) in searches)
+        {
+            isPartial |= !task.IsCompleted;
+            run.CancelQuietly();
+
+            var found = run.ToSnapshot(0);
+            isPartial |= found.Truncated;
+            hits.AddRange(found.Hits.Select(hit => new PlacedHit(run.RootId, hit)));
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+
+        return hits.Count > MaxHits ? (hits.GetRange(0, MaxHits), true) : (hits, isPartial);
+    }
+
+    private async Task WalkQuietlyAsync(SearchRun run, IStorageProvider provider)
+    {
+        try
+        {
+            await WalkAsync(run, provider, run.Token);
+        }
+        catch (OperationCanceledException)
+        {
+            // Die Zeit ist um.
+        }
+        catch (Exception exception)
+        {
+            _log.LogWarning(exception, "Speicherort {RootId} ließ sich nicht durchsuchen", run.RootId);
+            run.MarkTruncated();
+        }
+    }
+
     // ---------------------------------------------------------------- Durchlauf
 
     private async Task RunAsync(SearchRun run)

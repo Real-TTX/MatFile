@@ -518,4 +518,26 @@
   <data name="Explorer.UploadFolder"><value>Ordner hochladen</value></data>
   <data name="Explorer.UploadMany"><value>{0} Dateien</value></data>
   <data name="Explorer.UploadProgress"><value>{0} von {1}</value></data>
+  <data name="Apps.NotFound"><value>Diese Datei oder diesen Ordner gibt es nicht (mehr).</value></data>
+  <data name="Apps.UploadNotFound"><value>Diesen Upload gibt es nicht (mehr).</value></data>
+  <data name="Apps.JobNotFound"><value>Diesen Vorgang gibt es nicht (mehr).</value></data>
+  <data name="Apps.UnknownCall"><value>Diesen Aufruf kennt MatFile nicht.</value></data>
+  <data name="Apps.NotAllowed"><value>Dafür fehlt dir das Recht.</value></data>
+  <data name="Apps.ReadOnly"><value>Dieser Speicherort ist nur lesbar.</value></data>
+  <data name="Apps.LocationFixed"><value>Ein Speicherort lässt sich hier nicht umbenennen oder löschen.</value></data>
+  <data name="Apps.LevelFixed"><value>Auf dieser Ebene lässt sich nichts ändern.</value></data>
+  <data name="Apps.NameTaken"><value>Diesen Namen gibt es hier schon.</value></data>
+  <data name="Apps.NameInvalid"><value>Bitte wähle einen anderen Namen.</value></data>
+  <data name="Apps.ParentMissing"><value>Bitte wähle einen Ordner.</value></data>
+  <data name="Apps.ValueInvalid"><value>Die Anfrage lässt sich nicht lesen.</value></data>
+  <data name="Apps.SizeInvalid"><value>Die Größe der Datei fehlt oder stimmt nicht.</value></data>
+  <data name="Apps.UploadGap"><value>Vor diesem Stück fehlt noch eines.</value></data>
+  <data name="Apps.UploadIncomplete"><value>Die Datei ist nicht vollständig angekommen.</value></data>
+  <data name="Apps.TooLarge"><value>Diese Datei ist größer als erlaubt.</value></data>
+  <data name="Apps.PieceTooLarge"><value>Dieses Stück ist größer als erlaubt.</value></data>
+  <data name="Apps.RangeInvalid"><value>So weit reicht die Datei nicht.</value></data>
+  <data name="Apps.SpaceFull"><value>Hier ist kein Platz mehr.</value></data>
+  <data name="Apps.Unavailable"><value>Dieser Speicherort antwortet gerade nicht.</value></data>
+  <data name="Apps.TooManyRequests"><value>Zu viele Anfragen. Bitte versuche es in einer Minute noch einmal.</value></data>
+  <data name="Apps.Failed"><value>Das hat nicht geklappt. Bitte versuche es noch einmal.</value></data>
 </root>

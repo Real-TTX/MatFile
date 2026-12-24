@@ -126,6 +126,7 @@ public sealed class WebDavStorageProvider : IStorageProvider
             HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden => StorageException.AccessDenied(),
             HttpStatusCode.Conflict or HttpStatusCode.PreconditionFailed or (HttpStatusCode)423 =>
                 StorageException.Conflict(path),
+            HttpStatusCode.InsufficientStorage => StorageException.SpaceFull(),
             _ => new StorageException("remote_error", $"{(int)response.StatusCode} {response.ReasonPhrase}")
         };
     }

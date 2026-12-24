@@ -29,6 +29,7 @@
                 @foreach (var item in Model.Items)
                 {
                     var root = Model.RootName(item.RootId);
+                    var device = ActivityModel.DeviceOf(item);
                     <tr>
                         <td data-label="@L["Activity.What"]"><strong>@Model.ActionLabel(item.Action)</strong></td>
                         <td data-label="@L["Activity.Where"]" class="mf-activity-path">
@@ -41,7 +42,7 @@
                                 @root<text>/</text>@item.Path
                             }
                         </td>
-                        <td data-label="@L["Activity.Who"]">@(item.User ?? item.Username ?? "–")</td>
+                        <td data-label="@L["Activity.Who"]" class="mf-activity-who"><span>@(item.User ?? item.Username ?? "–")@if (device is not null) { <small>@device</small> }</span></td>
                         <td data-label="@L["Activity.When"]">@UiDates.Stamp(item.Date)</td>
                         <td data-label="@L["Activity.Ip"]" class="mat-mono mat-hide-sm">@(item.Ip ?? "–")</td>
                     </tr>

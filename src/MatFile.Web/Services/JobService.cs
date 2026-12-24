@@ -6,14 +6,15 @@ using Microsoft.EntityFrameworkCore;
 
 namespace MatFile.Web.Services;
 
-/// <summary>Auftragsdaten eines Hintergrundjobs.</summary>
+/// <summary>Auftragsdaten eines Hintergrundjobs. <c>Device</c> ist das Gerät, von dem er kommt (null: der Browser).</summary>
 public record JobPayload(
     long SourceRootId,
     string[] Paths,
     long TargetRootId = 0,
     string TargetPath = "",
     string? TargetName = null,
-    bool Overwrite = false);
+    bool Overwrite = false,
+    string? Device = null);
 
 public record JobView(
     string Token,

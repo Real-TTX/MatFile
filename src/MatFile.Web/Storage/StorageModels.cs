@@ -72,6 +72,9 @@ public class StorageException : Exception
     public static StorageException Conflict(string path)
         => new("conflict", $"Target already exists: {path}");
 
+    public static StorageException SpaceFull()
+        => new("space_full", "No space left.");
+
     public static StorageException AccessDenied()
         => new("access_denied", "Not allowed for this storage location.");
 

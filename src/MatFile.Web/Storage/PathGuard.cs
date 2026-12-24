@@ -9,6 +9,9 @@ public static class PathGuard
     private static readonly StringComparison Comparison =
         OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
 
+    /// <summary>So vielen Links folgt auch Linux höchstens.</summary>
+    private const int MaxLinks = 40;
+
     /// <summary>Bringt einen relativen Pfad in die interne Form: Schrägstriche, ohne führende/abschließende Trenner.</summary>
     public static string Normalize(string? relativePath)
     {
@@ -105,7 +108,7 @@ public static class PathGuard
             return false;
         }
 
-        if (!allowLinksOutside && !IsLinkTargetInside(root, candidate))
+        if (!allowLinksOutside && !StaysInside(root, candidate))
         {
             return false;
         }
@@ -131,6 +134,57 @@ public static class PathGuard
             : normalizedRoot + Path.DirectorySeparatorChar;
 
         return candidate.StartsWith(prefix, Comparison);
+    }
+
+    /// <summary>
+    /// Folgt jedem Link auf dem Weg, nicht nur dem letzten: "Link/Datei.txt" führt genauso hinaus wie der Link selbst.
+    /// Was es nicht gibt, gilt als unverdächtig (z. B. beim Anlegen).
+    /// </summary>
+    private static bool StaysInside(string root, string candidate)
+    {
+        // Bei "/" und "C:\" gehört das Trennzeichen zum Root.
+        var separators = new[] { Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar };
+        var rest = new Stack<string>(candidate[root.Length..].Split(separators, StringSplitOptions.RemoveEmptyEntries).Reverse());
+        var current = root;
+
+        // Ein Link kann auf den nächsten zeigen; ein Kreis endet hier.
+        for (var links = 0; rest.Count > 0;)
+        {
+            var next = Path.Combine(current, rest.Pop());
+            string? link;
+
+            try
+            {
+                link = new FileInfo(next).LinkTarget;
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+                // Nicht lesbar: lieber nicht ausliefern.
+                return false;
+            }
+
+            if (link is null)
+            {
+                current = next;
+                continue;
+            }
+
+            var target = Path.GetFullPath(Path.Combine(current, link));
+            if (++links > MaxLinks || !IsInside(root, target))
+            {
+                return false;
+            }
+
+            // Auch der Weg zum Ziel kann über Links führen, also noch einmal von vorn.
+            foreach (var segment in target[root.Length..].Split(separators, StringSplitOptions.RemoveEmptyEntries).Reverse())
+            {
+                rest.Push(segment);
+            }
+
+            current = root;
+        }
+
+        return true;
     }
 
     /// <summary>
