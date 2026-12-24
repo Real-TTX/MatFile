@@ -197,10 +197,12 @@ public sealed class AccountRightsTests(MatFileFactory site) : IClassFixture<MatF
         Assert.Equal(HttpStatusCode.Redirect, next.StatusCode);
         Assert.StartsWith("/Login", SignIn.Path(next));
 
-        // Wer sein eigenes setzt, bleibt angemeldet.
+        // Wer sein eigenes setzt, bleibt dort angemeldet, wo es geschieht.
         var (helpdesk, role) = AddHelpdesk("helpdesk-own-password");
         var own = await site.SignedInAsync(helpdesk);
-        Assert.True((await SaveAsync(helpdesk, "helpdesk-own-password", [role], caller: helpdesk, "Neu-1234567")).Success);
+        var saved = await own.PostPageAsync($"/Admin/Users/Edit?id={helpdesk}",
+            [("Username", "helpdesk-own-password"), ("IsActive", "true"), ("Password", "Neu-1234567"), ("RoleIds", $"{role}")]);
+        Assert.Equal("/Admin/Users", SignIn.Path(saved));
         Assert.Equal(HttpStatusCode.OK, (await own.GetAsync("/")).StatusCode);
     }
 
