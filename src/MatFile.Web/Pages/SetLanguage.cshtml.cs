@@ -1,10 +1,8 @@
-using MatFile.Web.Data;
 using MatFile.Web.Security;
 using MatFile.Web.Services;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Mvc.RazorPages;
-using Microsoft.EntityFrameworkCore;
 
 namespace MatFile.Web.Pages;
 
@@ -12,9 +10,9 @@ namespace MatFile.Web.Pages;
 [AllowAnonymous]
 public class SetLanguageModel : PageModel
 {
-    private readonly MatFileDbContext _db;
+    private readonly ExplorerStateService _state;
 
-    public SetLanguageModel(MatFileDbContext db) => _db = db;
+    public SetLanguageModel(ExplorerStateService state) => _state = state;
 
     public IActionResult OnGet() => RedirectToPage("/Index");
 
@@ -25,24 +23,7 @@ public class SetLanguageModel : PageModel
 
         if (User.GetUserId() is { } userId)
         {
-            var setting = await _db.UserSetting
-                .FirstOrDefaultAsync(s => s.UserId == userId && s.SettingKey == MatFileCultures.UserSettingKey);
-
-            if (setting is null)
-            {
-                _db.UserSetting.Add(new UserSetting
-                {
-                    UserId = userId,
-                    SettingKey = MatFileCultures.UserSettingKey,
-                    SettingValue = selected
-                });
-            }
-            else
-            {
-                setting.SettingValue = selected;
-            }
-
-            await _db.SaveChangesAsync();
+            await _state.SaveLanguageAsync(userId, selected);
         }
 
         return Redirect(!string.IsNullOrEmpty(returnUrl) && Url.IsLocalUrl(returnUrl) ? returnUrl : "/");

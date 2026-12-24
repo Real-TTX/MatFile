@@ -81,21 +81,38 @@ public sealed class ExplorerStateService
         settings.SortDir = settings.SortDir == "desc" ? "desc" : "asc";
         settings.SidebarWidth = Math.Clamp(settings.SidebarWidth, 180, 520);
 
-        var json = JsonSerializer.Serialize(settings, JsonOptions);
+        await SaveValueAsync(userId, SettingsKey, JsonSerializer.Serialize(settings, JsonOptions));
+    }
 
-        var entry = await _db.UserSetting
-            .FirstOrDefaultAsync(s => s.UserId == userId && s.SettingKey == SettingsKey);
+    /// <summary>Merkt sich die Sprachwahl des Benutzers.</summary>
+    public Task SaveLanguageAsync(long userId, string culture)
+        => SaveValueAsync(userId, MatFileCultures.UserSettingKey, culture);
 
-        if (entry is null)
+    private async Task SaveValueAsync(long userId, string key, string value)
+    {
+        for (var retried = false; ; retried = true)
         {
-            _db.UserSetting.Add(new UserSetting { UserId = userId, SettingKey = SettingsKey, SettingValue = json });
-        }
-        else
-        {
-            entry.SettingValue = json;
-        }
+            var entry = await _db.UserSetting.FirstOrDefaultAsync(s => s.UserId == userId && s.SettingKey == key);
 
-        await _db.SaveChangesAsync();
+            if (entry is null)
+            {
+                entry = new UserSetting { UserId = userId, SettingKey = key };
+                _db.UserSetting.Add(entry);
+            }
+
+            entry.SettingValue = value;
+
+            try
+            {
+                await _db.SaveChangesAsync();
+                return;
+            }
+            catch (DbUpdateException) when (!retried)
+            {
+                // Ein zweiter Tab oder ein zweites Gerät hat die Einstellung im selben Moment angelegt: jetzt gibt es sie.
+                _db.Entry(entry).State = EntityState.Detached;
+            }
+        }
     }
 
     // ---------------------------------------------------------------- Favoriten
