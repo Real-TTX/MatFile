@@ -92,7 +92,7 @@ jobs:
           mkdir -p "$STORAGE/ansicht/Ordner" "$SHOTS"
           echo "Beispiel" | tee "$STORAGE/liesmich.txt" > "$STORAGE/ansicht/liesmich.txt"
 
-          # Zwei Server: einer allein lässt nur zehn Anmeldungen in der Minute zu.
+          # Zwei Server: einer allein lässt nur zwanzig Anmeldungen in der Minute zu.
           trap 'kill $(jobs -p) 2>/dev/null || true' EXIT
           pushd src/MatFile.Web
           for PORT in 2223 2224; do
