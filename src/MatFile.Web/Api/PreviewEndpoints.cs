@@ -220,7 +220,7 @@ public static class PreviewEndpoints
             }
             catch (StorageException exception)
             {
-                return Results.Json(new { error = exception.Code }, statusCode: StatusCodes.Status400BadRequest);
+                return FileOperationEndpoints.Problem(exception.Code);
             }
         });
 

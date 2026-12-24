@@ -180,6 +180,12 @@ public static class AppEndpoints
 
         http.Response.Clear();
         http.Response.Headers.CacheControl = "no-store";
+
+        if (status == StatusCodes.Status429TooManyRequests)
+        {
+            http.Response.Headers.RetryAfter = "60";
+        }
+
         return Json(new AppError(TextsOf(http)[text], known?.Field ?? field, known?.Current), status).ExecuteAsync(http);
     }
 
@@ -194,7 +200,7 @@ public static class AppEndpoints
     };
 
     /// <summary>Status, Satz und Feld zu einem Fehlercode. Diese Liste ist Teil der Schnittstelle.</summary>
-    private static (int Status, string Text, string? Field) Describe(string? code) => code switch
+    public static (int Status, string Text, string? Field) Describe(string? code) => code switch
     {
         "invalid_value" => (StatusCodes.Status400BadRequest, "Apps.ValueInvalid", null),
         "invalid_name" => (StatusCodes.Status400BadRequest, "Apps.NameInvalid", "name"),
@@ -219,6 +225,8 @@ public static class AppEndpoints
         "upload_too_large" => (StatusCodes.Status413PayloadTooLarge, "Apps.TooLarge", "size"),
         "piece_too_large" => (StatusCodes.Status413PayloadTooLarge, "Apps.PieceTooLarge", "size"),
         "range_invalid" => (StatusCodes.Status416RangeNotSatisfiable, "Apps.RangeInvalid", null),
+        "locked" => (StatusCodes.Status423Locked, "Apps.Locked", null),
+        "too_many_searches" => (StatusCodes.Status429TooManyRequests, "Apps.TooManyRequests", null),
 
         "root_unavailable" or "connection_failed" or "remote_error" or "provider_not_supported"
             or "share_missing" or "share_not_found" or "share_list_failed" => (StatusCodes.Status503ServiceUnavailable, "Apps.Unavailable", null),

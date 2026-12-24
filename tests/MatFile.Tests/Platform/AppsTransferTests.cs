@@ -7,6 +7,7 @@ using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
 using System.Xml.Linq;
+using MatFile.Web.Api;
 using MatFile.Web.Data;
 using MatFile.Web.Services;
 using MatFile.Web.Storage;
@@ -16,6 +17,7 @@ using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
 
 namespace MatFile.Tests.Platform;
 
@@ -197,7 +199,398 @@ public sealed class AppsTransferTests : IAsyncLifetime
         Assert.True((await _app.GetFromJsonAsync<JsonElement>(Files + "/search?q=abc")).GetProperty("isPartial").GetBoolean());
     }
 
+    // ---------------------------------------------------------------- Abschließen, wenn die Gegenstelle nicht mitspielt
+
+    [Fact]
+    public async Task The_rest_of_a_broken_attempt_is_not_a_taken_name()
+    {
+        var id = await UploadedAsync("film.mp4", "0123456789");
+        _dav.Files[Hidden(id)] = "0123"u8.ToArray();
+
+        Assert.Equal((HttpStatusCode.Created, "film.mp4"), await FinishAsync(id));
+        Assert.Equal(["film.mp4"], _dav.Files.Keys);
+        Assert.Equal("0123456789", Remote("film.mp4"));
+    }
+
+    [Theory]
+    [InlineData("Fail", "bild.jpg")]
+    [InlineData("Rename", "bild (2).jpg")]
+    public async Task A_name_that_was_given_although_the_answer_got_lost_is_recognised(string onConflict, string name)
+    {
+        if (onConflict == "Rename")
+        {
+            _dav.Files["bild.jpg"] = "da"u8.ToArray();
+        }
+
+        // Der Proxy davor gibt auf, der Server dahinter hat umbenannt.
+        _dav.AfterMove = () => HttpStatusCode.GatewayTimeout;
+        var id = await UploadedAsync("bild.jpg", "0123456789", onConflict);
+        Assert.Equal((HttpStatusCode.Created, name), await FinishAsync(id));
+        Assert.Equal((HttpStatusCode.Created, name), await FinishAsync(id));
+        Assert.Equal("0123456789", Remote(name));
+        Assert.Equal(onConflict == "Rename" ? 2 : 1, _dav.Files.Count);
+    }
+
+    [Theory]
+    [InlineData("Fail", "bild.jpg")]
+    [InlineData("Rename", "bild (2).jpg")]
+    public async Task The_next_attempt_recognises_it_when_the_server_was_gone_right_after(string onConflict, string name)
+    {
+        if (onConflict == "Rename")
+        {
+            _dav.Files["bild.jpg"] = "da"u8.ToArray();
+        }
+
+        _dav.AfterMove = () =>
+        {
+            _dav.Refuse = (_, _) => HttpStatusCode.BadGateway;
+            return HttpStatusCode.BadGateway;
+        };
+        var id = await UploadedAsync("bild.jpg", "0123456789", onConflict);
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, (await FinishAsync(id)).Status);
+
+        (_dav.Refuse, _dav.AfterMove) = (null, null);
+        Assert.Equal((HttpStatusCode.Created, name), await FinishAsync(id));
+        Assert.Equal(onConflict == "Rename" ? 2 : 1, _dav.Files.Count);
+        Assert.Empty(Directory.EnumerateFiles(Uploads, "*.part"));
+    }
+
+    [Fact]
+    public async Task The_file_of_somebody_else_is_never_taken_for_the_own_one()
+    {
+        // Weder umbenennen noch gleich unter dem Namen schreiben: dieser Versuch hat nichts hinterlassen.
+        _dav.Refuse = (method, path) => method == "MOVE" || (method == "PUT" && !path.StartsWith('.')) ? HttpStatusCode.Forbidden : null;
+        var id = await UploadedAsync("bild.jpg", "0123456789");
+        Assert.Equal(HttpStatusCode.Forbidden, (await FinishAsync(id)).Status);
+        Assert.Empty(_dav.Files);
+
+        // Zufällig genauso groß.
+        _dav.Refuse = null;
+        _dav.Files["bild.jpg"] = "9876543210"u8.ToArray();
+        Assert.Equal(HttpStatusCode.Conflict, (await FinishAsync(id)).Status);
+        Assert.Equal("9876543210", Remote("bild.jpg"));
+    }
+
+    [Fact]
+    public async Task A_server_that_takes_files_but_renames_none_gets_them_under_their_name()
+    {
+        _dav.Refuse = (method, _) => method switch { "MOVE" => HttpStatusCode.BadGateway, "DELETE" => HttpStatusCode.Forbidden, _ => null };
+        var parent = AppItemId.Of(_remote, "");
+
+        Assert.Equal(HttpStatusCode.Created, (await _app.PostAsync($"{Files}/files?parentId={parent}&name=a.txt", new StringContent("eins"))).StatusCode);
+        Assert.Equal("eins", Remote("a.txt"));
+
+        // Hier darf MatFile auch nichts löschen: der versteckte Rest bleibt bei diesem einen Mal, danach weiß es Bescheid.
+        Assert.Single(_dav.Files.Keys, path => path.EndsWith(".matfile-part", StringComparison.Ordinal));
+        _dav.Puts.Clear();
+        Assert.Equal(HttpStatusCode.Conflict, (await _app.PostAsync($"{Files}/files?parentId={parent}&name=a.txt", new StringContent("zwei"))).StatusCode);
+        var second = await _app.PostAsync($"{Files}/files?parentId={parent}&name=a.txt&onConflict=Rename", new StringContent("zwei"));
+        Assert.Equal("a (2).txt", (await second.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("name").GetString());
+        var id = await UploadedAsync("b.txt", "drei");
+        Assert.Equal((HttpStatusCode.Created, "b.txt"), await FinishAsync(id));
+        Assert.Equal(["a (2).txt", "b.txt"], _dav.Puts);
+        Assert.Equal("eins", Remote("a.txt"));
+    }
+
+    [Fact]
+    public async Task The_pages_upload_to_a_server_that_renames_none_too()
+    {
+        _dav.Refuse = (method, _) => method == "MOVE" ? HttpStatusCode.BadGateway : null;
+        var browser = await BrowserAsync();
+
+        Assert.Equal(HttpStatusCode.OK, (await PageUploadAsync(browser, "seite.txt", "0123456789")).Status);
+        Assert.Equal(["seite.txt"], _dav.Files.Keys);
+        Assert.Equal("0123456789", Remote("seite.txt"));
+    }
+
+    [Theory]
+    [InlineData(4)]
+    [InlineData(0)]
+    public async Task A_file_that_was_cut_off_silently_is_not_taken_for_whole(int kept)
+    {
+        _dav.KeepsAtMost = kept;
+        var parent = AppItemId.Of(_remote, "");
+        Assert.Equal(HttpStatusCode.InsufficientStorage, (await _app.PostAsync($"{Files}/files?parentId={parent}&name=neu.txt", new StringContent("0123456789"))).StatusCode);
+        Assert.Empty(_dav.Files);
+
+        // Der Upload bleibt: er ist die einzige ganze Kopie.
+        var id = await UploadedAsync("neu.txt", "0123456789");
+        Assert.Equal(HttpStatusCode.InsufficientStorage, (await FinishAsync(id)).Status);
+        Assert.Empty(_dav.Files);
+        Assert.Equal(10, (await _app.GetFromJsonAsync<JsonElement>($"{Files}/uploads/{id}")).GetProperty("received").GetInt64());
+
+        // Auch beim Ersetzen durch die Seiten, wo es keinen versteckten Namen gibt.
+        _dav.KeepsAtMost = null;
+        _dav.Files["alt.txt"] = "alt"u8.ToArray();
+        _dav.KeepsAtMost = kept;
+        Assert.Equal((HttpStatusCode.InsufficientStorage, "space_full"), await PageUploadAsync(await BrowserAsync(), "alt.txt", "0123456789", overwrite: true));
+
+        _dav.KeepsAtMost = null;
+        Assert.Equal((HttpStatusCode.Created, "neu.txt"), await FinishAsync(id));
+        Assert.Equal("0123456789", Remote("neu.txt"));
+    }
+
+    [Fact]
+    public async Task A_server_that_tells_no_sizes_is_believed()
+    {
+        _dav.HidesSizes = true;
+        var id = await UploadedAsync("a.txt", "0123456789");
+        Assert.Equal((HttpStatusCode.Created, "a.txt"), await FinishAsync(id));
+
+        // Auch wenn sich dort nichts lesen lässt: ein Ordner nur zum Abgeben.
+        _dav.Refuse = (method, _) => method == "GET" ? HttpStatusCode.Forbidden : null;
+        id = await UploadedAsync("b.txt", "0123456789");
+        Assert.Equal((HttpStatusCode.Created, "b.txt"), await FinishAsync(id));
+
+        // Eine leere Datei ist leer.
+        id = await UploadedAsync("leer.txt", "");
+        Assert.Equal((HttpStatusCode.Created, "leer.txt"), await FinishAsync(id));
+        Assert.Equal(["a.txt", "b.txt", "leer.txt"], _dav.Files.Keys.Order());
+    }
+
+    [Fact]
+    public async Task The_pages_get_an_answer_when_a_library_fails()
+    {
+        // Kein StorageException, sondern was der XML-Leser wirft.
+        _dav.Garbles = true;
+        Assert.Equal((HttpStatusCode.ServiceUnavailable, "root_unavailable"), await PageUploadAsync(await BrowserAsync(), "a.txt", "x"));
+
+        foreach (var (code, status) in new[] { ("locked", 423), ("space_full", 507), ("root_unavailable", 503), ("connection_failed", 503), ("conflict", 409), ("invalid_name", 400) })
+        {
+            Assert.Equal(status, ((IStatusCodeHttpResult)FileOperationEndpoints.Problem(code)).StatusCode);
+        }
+    }
+
+    // ---------------------------------------------------------------- Listen
+
+    [Fact]
+    public async Task A_folder_is_read_once_for_all_its_pages()
+    {
+        _dav.Folders["fotos"] = 0;
+        foreach (var number in Enumerable.Range(1, 6))
+        {
+            _dav.Files[$"fotos/{number}.jpg"] = [1];
+        }
+
+        var parent = AppItemId.Of(_remote, "fotos");
+
+        Assert.Equal(("1.jpg 2.jpg", 6), await PageAsync(_app, parent, 0));
+        Assert.Equal(1, _dav.Lists);
+
+        // Was inzwischen am Server geschieht, verschiebt die Seiten nicht gegeneinander.
+        _dav.Files["fotos/0.jpg"] = [1];
+        Assert.Equal(("3.jpg 4.jpg", 6), await PageAsync(_app, parent, 2));
+        Assert.Equal(("5.jpg 6.jpg", 6), await PageAsync(_app, parent, 4));
+        Assert.Equal(1, _dav.Lists);
+
+        // Eine andere Reihenfolge ist eine andere Liste, und die erste Seite wird immer gelesen.
+        Assert.Equal(("4.jpg 3.jpg", 7), await PageAsync(_app, parent, 2, "&descending=true"));
+        Assert.Equal(("0.jpg 1.jpg", 7), await PageAsync(_app, parent, 0));
+        Assert.Equal(3, _dav.Lists);
+
+        // Was über MatFile geschieht, gilt sofort: hochladen, umbenennen, löschen, ein Ordner.
+        Assert.Equal(HttpStatusCode.Created, (await _app.PostAsync($"{Files}/files?parentId={parent}&name=7.jpg", new StringContent("x"))).StatusCode);
+        Assert.Equal(("2.jpg 3.jpg", 8), await PageAsync(_app, parent, 2));
+        await _app.PostAsJsonAsync($"{Files}/items/{AppItemId.Of(_remote, "fotos/0.jpg")}/rename", new { name = "9.jpg" });
+        Assert.Equal(("3.jpg 4.jpg", 8), await PageAsync(_app, parent, 2));
+        await _app.DeleteAsync($"{Files}/items/{AppItemId.Of(_remote, "fotos/1.jpg")}");
+        Assert.Equal(("4.jpg 5.jpg", 7), await PageAsync(_app, parent, 2));
+        Assert.Equal(6, _dav.Lists);
+        Assert.Equal(("6.jpg 7.jpg", 7), await PageAsync(_app, parent, 4));
+        Assert.Equal(6, _dav.Lists);
+
+        // Nach einer halben Minute ist sie alt.
+        var lists = _site.Services.GetRequiredService<IOptions<FolderLists>>().Value;
+        lists.Clock = new Later(FolderLists.Lifetime + TimeSpan.FromSeconds(1));
+        _dav.Files["fotos/8.jpg"] = [1];
+        Assert.Equal(("6.jpg 7.jpg", 8), await PageAsync(_app, parent, 4));
+        Assert.Equal(7, _dav.Lists);
+    }
+
+    [Fact]
+    public async Task A_kept_list_is_only_for_those_who_may_see_it()
+    {
+        foreach (var number in Enumerable.Range(1, 5))
+        {
+            _dav.Files[$"{number}.jpg"] = [1];
+        }
+
+        var parent = AppItemId.Of(_remote, "");
+        await PageAsync(_app, parent, 0);
+
+        var person = SignIn.AddUser(_site, "transfer-vera", "Start12345", null);
+        var role = _site.AddRole("transfer-vera", Permission.UseExplorer);
+        _site.Db(db => { db.UserRole.Add(new UserRole { UserId = person, RoleId = role }); return db.SaveChanges(); });
+        var key = MatDeviceSignIn.KeyPrefix + Guid.NewGuid().ToString("N");
+        _site.Db(db => { db.UserDevice.Add(new UserDevice { UserId = person, KeyHash = MatDeviceSignIn.Hash(key), Client = "matdrive-ios", DeviceName = "iPad" }); return db.SaveChanges(); });
+        using var other = _site.CreateClient();
+        other.DefaultRequestHeaders.Authorization = new("Bearer", key);
+        Assert.Equal(HttpStatusCode.NotFound, (await other.GetAsync($"{Files}/items?parentId={parent}&offset=2&limit=2")).StatusCode);
+
+        // Derselbe Speicherort an einer anderen Stelle ist ein anderer.
+        _dav.Folders["anders"] = 0;
+        _site.Db(db => { db.StorageRoot.Single(r => r.Id == _remote).BasePath = "/anders"; return db.SaveChanges(); });
+        Assert.Equal(("", 0), await PageAsync(_app, parent, 2));
+    }
+
+    [Fact]
+    public async Task Only_entries_whose_id_leads_back_to_them_are_listed()
+    {
+        _dav.Folders["a"] = 0;
+        _dav.Folders["c\\d"] = 0;
+        foreach (var path in new[] { "a/b.txt", "a\\b.txt", "bericht.txt", "bericht.txt ", "mit\tTab.txt", "c\\d/in.txt" })
+        {
+            _dav.Files[path] = Encoding.UTF8.GetBytes(path);
+        }
+
+        var list = await _app.GetFromJsonAsync<JsonElement>($"{Files}/items?parentId={AppItemId.Of(_remote, "")}");
+        var found = await _app.GetFromJsonAsync<JsonElement>($"{Files}/search?q=.txt&parentId={AppItemId.Of(_remote, "")}");
+
+        foreach (var page in new[] { list, found })
+        {
+            var items = page.GetProperty("items").EnumerateArray().ToList();
+            var names = items.Select(item => item.GetProperty("name").GetString()!).ToList();
+            Assert.Equal(items.Count, page.GetProperty("total").GetInt32());
+            Assert.Contains("bericht.txt", names);
+            Assert.DoesNotContain(names, name => name.Contains('\\') || name.Contains('\t'));
+
+            foreach (var item in items.Where(item => item.GetProperty("kind").GetString() == "File"))
+            {
+                // Was unter der Kennung liegt, ist genau dieser Eintrag und nicht der daneben.
+                var content = await _app.GetStringAsync($"{Files}/items/{item.GetProperty("id").GetString()}/content");
+                Assert.Equal(item.GetProperty("name").GetString(), content[(content.LastIndexOf('/') + 1)..]);
+            }
+        }
+
+        Assert.Equal(["a/b.txt"], await Task.WhenAll(found.GetProperty("items").EnumerateArray().Where(i => i.GetProperty("name").GetString() == "b.txt")
+            .Select(i => _app.GetStringAsync($"{Files}/items/{i.GetProperty("id").GetString()}/content"))));
+    }
+
+    [Fact]
+    public async Task A_missing_base_folder_is_not_a_deleted_folder()
+    {
+        _dav.Folders["fotos"] = 0;
+        var url = $"{Files}/items?parentId={AppItemId.Of(_remote, "fotos")}";
+        Assert.Equal(HttpStatusCode.OK, (await _app.GetAsync(url)).StatusCode);
+
+        _dav.Folders.TryRemove("fotos", out _);
+        Assert.Equal(HttpStatusCode.NotFound, (await _app.GetAsync(url)).StatusCode);
+
+        // Der ganze Speicherort ist weg, etwa eine Platte, die nicht eingehängt ist.
+        _dav.Folders.Clear();
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, (await _app.GetAsync(url)).StatusCode);
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, (await _app.GetAsync($"{Files}/items?parentId={AppItemId.Of(_remote, "")}")).StatusCode);
+    }
+
+    // ---------------------------------------------------------------- Suche
+
+    [Fact]
+    public async Task A_new_search_takes_the_place_of_the_oldest()
+    {
+        _dav.Files["treffer.txt"] = [1];
+        _site.Db(db => { db.StorageRoot.Single(r => r.Id == _root).IsEnabled = false; return db.SaveChanges(); });
+        _dav.Gate = new TaskCompletionSource();
+
+        // Wie jemand tippt: jeder Buchstabe eine Suche, und alle hängen noch.
+        var searches = new List<Task<JsonElement>>();
+        foreach (var query in new[] { "tr", "tre", "tref", "treff", "treffe", "treffer" })
+        {
+            searches.Add(_app.GetFromJsonAsync<JsonElement>($"{Files}/search?q={query}"));
+            var count = searches.Count;
+            await UntilAsync(() => _dav.Lists == count);
+        }
+
+        foreach (var given in searches[..2])
+        {
+            var page = await given.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal((0, true), (page.GetProperty("total").GetInt32(), page.GetProperty("isPartial").GetBoolean()));
+        }
+
+        Assert.All(searches[2..], search => Assert.False(search.IsCompleted));
+        _dav.Gate.SetResult();
+
+        foreach (var page in await Task.WhenAll(searches[2..]))
+        {
+            Assert.Equal((1, false), (page.GetProperty("total").GetInt32(), page.GetProperty("isPartial").GetBoolean()));
+        }
+    }
+
+    [Fact]
+    public async Task A_single_letter_searches_nothing()
+    {
+        _dav.Files["a.txt"] = [1];
+
+        // Ein "ü" aus zwei Zeichen ist auch nur eines.
+        foreach (var query in new[] { "a", "%20a%20", Uri.EscapeDataString("u\u0308") })
+        {
+            var page = await _app.GetFromJsonAsync<JsonElement>($"{Files}/search?q={query}");
+            Assert.Equal((0, false), (page.GetProperty("total").GetInt32(), page.GetProperty("isPartial").GetBoolean()));
+        }
+
+        Assert.Equal(0, _dav.Lists);
+    }
+
     // ---------------------------------------------------------------- Hilfen
+
+    private string Remote(string path) => Encoding.UTF8.GetString(_dav.Files[path]);
+
+    private static string Hidden(string id) => $".{Guid.Parse(id):N}.matfile-part";
+
+    /// <summary>Ein Upload in Stücken an den entfernten Speicherort, bei dem nur noch der Abschluss fehlt.</summary>
+    private async Task<string> UploadedAsync(string name, string text, string onConflict = "Fail")
+    {
+        var begun = await _app.PostAsJsonAsync(Files + "/uploads", new { size = text.Length, parentId = AppItemId.Of(_remote, ""), name, onConflict });
+        Assert.Equal(HttpStatusCode.Created, begun.StatusCode);
+        var id = (await begun.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("id").GetString()!;
+        Assert.Equal(HttpStatusCode.OK, (await _app.PutAsync($"{Files}/uploads/{id}/chunk?offset=0", new StringContent(text))).StatusCode);
+        return id;
+    }
+
+    private async Task<(HttpStatusCode Status, string? Name)> FinishAsync(string id)
+    {
+        var answer = await _app.PostAsync($"{Files}/uploads/{id}/finish", null);
+        var json = await answer.Content.ReadFromJsonAsync<JsonElement>();
+        return (answer.StatusCode, json.TryGetProperty("name", out var name) ? name.GetString() : null);
+    }
+
+    private static async Task<(string Names, int Total)> PageAsync(HttpClient app, string parent, int offset, string more = "")
+    {
+        var page = await app.GetFromJsonAsync<JsonElement>($"{Files}/items?parentId={parent}&offset={offset}&limit=2{more}");
+        return (string.Join(' ', page.GetProperty("items").EnumerateArray().Select(item => item.GetProperty("name").GetString())), page.GetProperty("total").GetInt32());
+    }
+
+    /// <summary>Ein angemeldeter Browser am echten Server.</summary>
+    private async Task<HttpClient> BrowserAsync()
+    {
+        using var scope = _site.Services.CreateScope();
+        var http = _site.Context(scope);
+        await scope.ServiceProvider.GetRequiredService<AuthService>().StartSessionAsync(http, _site.AdminId());
+        var browser = _site.CreateClient();
+        browser.DefaultRequestHeaders.Add("Cookie", http.Response.Headers.SetCookie.Select(cookie => cookie!.Split(';')[0]));
+        return browser;
+    }
+
+    /// <summary>Beginnen, ein Stück, abschließen - bis etwas davon scheitert.</summary>
+    private async Task<(HttpStatusCode Status, string? Error)> PageUploadAsync(HttpClient browser, string name, string text, bool overwrite = false)
+    {
+        var answer = await browser.PostAsJsonAsync("/api/fs/upload/begin", new { rootId = _remote, path = "", name, size = text.Length, overwrite });
+
+        if (answer.IsSuccessStatusCode)
+        {
+            var id = (await answer.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("uploadId").GetString();
+            Assert.Equal(HttpStatusCode.OK, (await browser.PostAsync($"/api/fs/upload/chunk?uploadId={id}&offset=0", new StringContent(text))).StatusCode);
+            answer = await browser.PostAsync($"/api/fs/upload/finish?uploadId={id}", null);
+        }
+
+        var json = await answer.Content.ReadFromJsonAsync<JsonElement>();
+        return (answer.StatusCode, json.TryGetProperty("error", out var error) ? error.GetString() : null);
+    }
+
+    /// <summary>Die Uhr, um so viel vorgestellt.</summary>
+    private sealed class Later(TimeSpan ahead) : TimeProvider
+    {
+        public override DateTimeOffset GetUtcNow() => base.GetUtcNow() + ahead;
+    }
 
     private string Uploads => Directory.CreateDirectory(Path.Combine(_site.DataDirectory, "temp", "uploads")).FullName;
 
@@ -242,6 +635,32 @@ public sealed class AppsTransferTests : IAsyncLifetime
         /// <summary>Behält bei jedem PUT nur die Hälfte und antwortet mit diesem Status.</summary>
         public HttpStatusCode? HalfWrites { get; set; }
 
+        /// <summary>Behält von jeder Datei höchstens so viel, sagt es aber nicht.</summary>
+        public int? KeepsAtMost { get; set; }
+
+        /// <summary>Nennt bei keiner Datei ihre Größe.</summary>
+        public bool HidesSizes { get; set; }
+
+        /// <summary>Antwortet auf PROPFIND mit etwas, das kein XML ist.</summary>
+        public bool Garbles { get; set; }
+
+        /// <summary>Lehnt eine Anfrage (Methode, Pfad) mit diesem Status ab; null: sie wird ausgeführt.</summary>
+        public Func<string, string, HttpStatusCode?>? Refuse { get; set; }
+
+        /// <summary>Benennt um und antwortet dann damit statt mit 201.</summary>
+        public Func<HttpStatusCode>? AfterMove { get; set; }
+
+        /// <summary>Solange es dieses Tor gibt und es zu ist, warten die Listen.</summary>
+        public TaskCompletionSource? Gate { get; set; }
+
+        /// <summary>Wohin geschrieben wurde.</summary>
+        public ConcurrentQueue<string> Puts { get; } = new();
+
+        private int _lists;
+
+        /// <summary>Wie oft der Inhalt eines Ordners gelesen wurde.</summary>
+        public int Lists => Volatile.Read(ref _lists);
+
         public int Reads { get; private set; }
 
         public string Address { get; private set; } = string.Empty;
@@ -270,8 +689,24 @@ public sealed class AppsTransferTests : IAsyncLifetime
         {
             var path = http.Request.Path.Value!.Trim('/');
 
+            if (Refuse?.Invoke(http.Request.Method, path) is { } refused)
+            {
+                http.Response.StatusCode = (int)refused;
+                return;
+            }
+
+            if (http.Request.Headers["Depth"] == "1")
+            {
+                Interlocked.Increment(ref _lists);
+                await (Gate?.Task.WaitAsync(http.RequestAborted) ?? Task.CompletedTask);
+            }
+
             switch (http.Request.Method)
             {
+                case "PROPFIND" when Garbles:
+                    http.Response.StatusCode = StatusCodes.Status207MultiStatus;
+                    await http.Response.WriteAsync("<html>Wartung");
+                    break;
                 case "PROPFIND" when Files.ContainsKey(path) || Folders.ContainsKey(path):
                     var paths = http.Request.Headers["Depth"] == "1" ? Files.Keys.Concat(Folders.Keys).Where(p => p.Length > 0 && Parent(p) == path).Prepend(path) : [path];
                     http.Response.StatusCode = StatusCodes.Status207MultiStatus;
@@ -280,7 +715,7 @@ public sealed class AppsTransferTests : IAsyncLifetime
                         new XElement(dav + "href", "/" + string.Join('/', p.Split('/').Select(Uri.EscapeDataString))),
                         new XElement(dav + "propstat", new XElement(dav + "prop",
                             new XElement(dav + "resourcetype", Folders.ContainsKey(p) ? new XElement(dav + "collection") : null),
-                            Files.TryGetValue(p, out var file) ? new XElement(dav + "getcontentlength", file.Length) : null,
+                            Files.TryGetValue(p, out var file) && !HidesSizes ? new XElement(dav + "getcontentlength", file.Length) : null,
                             new XElement(dav + "getlastmodified", new DateTime(2026, 12, 24, 20, 15, 0, DateTimeKind.Utc).ToString("R", CultureInfo.InvariantCulture)))))))).ToString());
                     break;
                 case "GET" when Files.TryGetValue(path, out var content):
@@ -291,7 +726,9 @@ public sealed class AppsTransferTests : IAsyncLifetime
                     using (var body = new MemoryStream())
                     {
                         await http.Request.Body.CopyToAsync(body);
-                        Files[path] = HalfWrites is null ? body.ToArray() : body.ToArray()[..(int)(body.Length / 2)];
+                        Puts.Enqueue(path);
+                        var kept = Math.Min(HalfWrites is null ? body.Length : body.Length / 2, KeepsAtMost ?? long.MaxValue);
+                        Files[path] = body.ToArray()[..(int)kept];
                         http.Response.StatusCode = (int)(HalfWrites ?? HttpStatusCode.Created);
                     }
 
@@ -299,6 +736,12 @@ public sealed class AppsTransferTests : IAsyncLifetime
                 case "MOVE":
                     var target = Uri.UnescapeDataString(new Uri(http.Request.Headers["Destination"]!).AbsolutePath).Trim('/');
                     http.Response.StatusCode = !Files.TryRemove(path, out var moved) ? 404 : Files.TryAdd(target, moved) ? 201 : 412;
+
+                    if (http.Response.StatusCode == StatusCodes.Status201Created && AfterMove is { } after)
+                    {
+                        http.Response.StatusCode = (int)after();
+                    }
+
                     break;
                 case "DELETE":
                     http.Response.StatusCode = Files.TryRemove(path, out _) ? 204 : 404;

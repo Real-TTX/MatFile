@@ -1,8 +1,10 @@
 using System.Diagnostics;
 using System.Globalization;
+using System.IO.Compression;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -427,6 +429,29 @@ public sealed partial class AppsApiTests : IClassFixture<AppsSite>, IDisposable
         Assert.Equal((SearchService.MaxHits, true), (page.GetProperty("total").GetInt32(), page.GetProperty("isPartial").GetBoolean()));
     }
 
+    /// <summary>Wie ein Mac es schreibt: das "ü" aus zwei Zeichen.</summary>
+    private static string Decomposed(string name) => name.Normalize(NormalizationForm.FormD);
+
+    [Fact]
+    public async Task A_name_is_found_however_its_umlauts_are_composed()
+    {
+        Write(Decomposed("Übersicht.pdf"), "x");
+        Write("Prüfung.pdf", "x");
+        var app = await _site.AppAsync();
+
+        foreach (var query in new[] { "übersicht", "prüfung" })
+        {
+            foreach (var typed in new[] { query, Decomposed(query) })
+            {
+                var page = await OkAsync(await app.GetAsync($"{Files}/search?q={Uri.EscapeDataString(typed)}"));
+                Assert.Equal(1, page.GetProperty("total").GetInt32());
+
+                // Die Kennung führt zu der Datei, wie sie wirklich heißt.
+                await OkAsync(await app.GetAsync($"{Files}/items/{Text(page.GetProperty("items")[0], "id")}"));
+            }
+        }
+    }
+
     // ---------------------------------------------------------------- Inhalt
 
     [Fact]
@@ -560,6 +585,63 @@ public sealed partial class AppsApiTests : IClassFixture<AppsSite>, IDisposable
     }
 
     [Fact]
+    public async Task New_names_are_composed_and_old_ones_stay_as_they_are()
+    {
+        var app = await _site.AppAsync();
+        var browser = await _site.SignedInAsync(_site.AdminId());
+
+        Assert.Equal("Übung", Text(await CreatedAsync(await PostAsync(app, "/folders", new { parentId = Id(""), name = Decomposed("Übung") })), "name"));
+        Assert.Equal("Tür.txt", Text(await CreatedAsync(await SendAsync(app, "Übung", Decomposed("Tür.txt"), "x")), "name"));
+        await ErrorAsync(await SendAsync(app, "Übung", "Tür.txt", "y"), HttpStatusCode.Conflict, "name");
+        await ErrorAsync(await PostAsync(app, "/uploads", new { size = 1, parentId = Id("Übung"), name = Decomposed("Tür.txt") }), HttpStatusCode.Conflict, "name");
+        Assert.Equal("Öl.txt", Text(await OkAsync(await PostAsync(app, $"/items/{Id("Übung/Tür.txt")}/rename", new { name = Decomposed("Öl.txt") })), "name"));
+
+        // Auch von den Seiten, samt den Leerzeichen am Rand.
+        await OkAsync(await browser.PostAsJsonAsync("/api/fs/folder", new { rootId = _root, path = "Übung", name = Decomposed("Süd") }));
+        await OkAsync(await browser.PostAsJsonAsync("/api/fs/file", new { rootId = _root, path = "Übung", name = Decomposed(" Grün.txt ") }));
+        var begun = await OkAsync(await browser.PostAsJsonAsync("/api/fs/upload/begin", new { rootId = _root, path = "Übung", name = Decomposed(" Blüte.txt "), size = 0, overwrite = false }));
+        await OkAsync(await browser.PostAsync($"/api/fs/upload/finish?uploadId={Text(begun, "uploadId")}", null));
+        Assert.Equal(new[] { "Blüte.txt", "Grün.txt", "Süd", "Öl.txt" }.Order(StringComparer.Ordinal),
+            Directory.EnumerateFileSystemEntries(Local("Übung")).Select(Path.GetFileName).Order(StringComparer.Ordinal));
+
+        // Was schon da ist, behält seinen Namen und seine Kennung, auch wenn jemand ihn unverändert bestätigt.
+        var old = Decomposed("Käse.txt");
+        Write(old, "x");
+        foreach (var name in new[] { "Käse.txt", old })
+        {
+            Assert.Equal(Id(old), Text(await OkAsync(await PostAsync(app, $"/items/{Id(old)}/rename", new { name })), "id"));
+            Assert.Equal(old, Text(await OkAsync(await browser.PostAsJsonAsync("/api/fs/rename", new { rootId = _root, path = old, newName = name })), "path"));
+        }
+
+        Assert.Equal([old], Directory.EnumerateFiles(_folder).Select(Path.GetFileName));
+        Assert.Equal(HttpStatusCode.BadRequest, (await browser.PostAsJsonAsync("/api/fs/rename", new { rootId = _root, path = old, newName = " " })).StatusCode);
+    }
+
+    [Fact]
+    public async Task An_archive_from_a_Mac_unpacks_with_composed_names()
+    {
+        using (var archive = ZipFile.Open(Local(Decomposed("Grüße.zip")), ZipArchiveMode.Create))
+        {
+            await using var entry = archive.CreateEntry(Decomposed("Ähre/Öl.txt")).Open();
+            entry.Write("x"u8);
+        }
+
+        var browser = await _site.SignedInAsync(_site.AdminId());
+
+        using (Runner())
+        {
+            await OkAsync(await browser.PostAsJsonAsync("/api/fs/extract", new { rootId = _root, path = Decomposed("Grüße.zip"), targetPath = "" }));
+
+            for (var attempt = 0; attempt < 200 && !File.Exists(Local("Grüße/Ähre/Öl.txt")); attempt++)
+            {
+                await Task.Delay(25);
+            }
+        }
+
+        Assert.Equal("x", File.ReadAllText(Local("Grüße/Ähre/Öl.txt")));
+    }
+
+    [Fact]
     public async Task Deleting_is_done_at_once_or_becomes_a_job()
     {
         Write("a.txt", "a");
@@ -612,7 +694,7 @@ public sealed partial class AppsApiTests : IClassFixture<AppsSite>, IDisposable
     {
         var app = await _site.AppAsync();
 
-        foreach (var (code, message) in new[] { ("access_denied", "You do not have the right to do this."), ("error", "That did not work. Please try again.") })
+        foreach (var (code, message) in new[] { ("access_denied", "You do not have the right to do this."), ("locked", "This file is locked right now."), ("error", "That did not work. Please try again.") })
         {
             var token = Guid.NewGuid();
             _site.Db(db =>
@@ -643,7 +725,7 @@ public sealed partial class AppsApiTests : IClassFixture<AppsSite>, IDisposable
         // Nie eine andere ersetzen.
         foreach (var conflict in new[] { "", "&onConflict=Fail" })
         {
-            var taken = await ErrorAsync(await SendAsync(app, "Ziel", "Angebot.pdf", "zwei", conflict), HttpStatusCode.Conflict, "name");
+            var taken = await ErrorAsync(await SendAsync(app, "Ziel", "Angebot.pdf", "sieben", conflict), HttpStatusCode.Conflict, "name");
             Assert.Equal(item.GetRawText(), taken.GetProperty("current").GetRawText());
         }
 
@@ -663,6 +745,38 @@ public sealed partial class AppsApiTests : IClassFixture<AppsSite>, IDisposable
         await ErrorAsync(await app.PostAsync(Files + "/files?name=x.pdf", new StringContent("x")), HttpStatusCode.BadRequest, "parentId");
         await ErrorAsync(await SendAsync(app, "Weg", "x.pdf", "x"), HttpStatusCode.NotFound);
         await ErrorAsync(await SendAsync(app, "Ziel/Neu.pdf", "x.pdf", "x"), HttpStatusCode.NotFound);
+        AssertNothingLeft();
+    }
+
+    [Fact]
+    public async Task A_file_that_is_sent_twice_can_be_recognised_by_its_checksum()
+    {
+        var app = await _site.AppAsync();
+        await CreatedAsync(await SendAsync(app, "", "Foto.jpg", "dieselben Bytes"));
+        Write("leer.jpg", "");
+        Directory.CreateDirectory(Local("Ordner"));
+
+        async Task<JsonElement> CurrentAsync(HttpResponseMessage answer) => (await ErrorAsync(answer, HttpStatusCode.Conflict, "name")).GetProperty("current");
+
+        // Noch einmal dieselbe, weil die Antwort verloren ging - und eine andere, die nur genauso groß ist.
+        foreach (var text in new[] { "dieselben Bytes", "die selben_Byte" })
+        {
+            var there = await CurrentAsync(await SendAsync(app, "", "Foto.jpg", text));
+            Assert.Equal(["id", "parentId", "kind", "name", "size", "contentType", "eTag", "sha256", "modifiedAt", "location"], Names(there));
+            Assert.Equal(Convert.ToHexStringLower(SHA256.HashData("dieselben Bytes"u8)), Text(there, "sha256"));
+        }
+
+        Assert.Equal(Convert.ToHexStringLower(SHA256.HashData([])), Text(await CurrentAsync(await SendAsync(app, "", "leer.jpg", "")), "sha256"));
+
+        // Anders groß, ohne angekündigte Größe, ein Ordner, ein Upload in Stücken: dafür liest niemand eine Datei.
+        Assert.DoesNotContain("sha256", Names(await CurrentAsync(await SendAsync(app, "", "Foto.jpg", "kürzer"))));
+        Assert.DoesNotContain("sha256", Names(await CurrentAsync(await app.PostAsync($"{Files}/files?parentId={Id("")}&name=Foto.jpg", new StreamContent(new Unknown("dieselben Bytes"u8.ToArray()))))));
+        Assert.DoesNotContain("sha256", Names(await CurrentAsync(await SendAsync(app, "", "Ordner", ""))));
+        Assert.DoesNotContain("sha256", Names(await CurrentAsync(await PostAsync(app, "/uploads", new { size = 15, parentId = Id(""), name = "Foto.jpg" }))));
+
+        // Wer die Datei nicht lesen darf, erfährt auch ihre Prüfsumme nicht.
+        var stranger = await PersonAsync("apps-ute", _site.AddRole("apps-ute", Permission.UseExplorer), RootPermissions.Full with { CanDownload = false });
+        Assert.DoesNotContain("sha256", Names(await CurrentAsync(await SendAsync(stranger, "", "Foto.jpg", "dieselben Bytes"))));
         AssertNothingLeft();
     }
 
@@ -965,6 +1079,14 @@ public sealed partial class AppsApiTests : IClassFixture<AppsSite>, IDisposable
         Assert.Equal("Diese Datei oder diesen Ordner gibt es nicht (mehr).", await SayAsync("de", HttpMethod.Get, $"/items/{Id("weg")}"));
         Assert.Equal("Ein Speicherort lässt sich hier nicht umbenennen oder löschen.", await SayAsync("de", HttpMethod.Delete, $"/items/{Id("")}"));
         Assert.Equal("Diesen Aufruf kennt MatFile nicht.", await SayAsync("de", HttpMethod.Get, "/shares"));
+    }
+
+    [Fact]
+    public void Passing_trouble_has_its_own_status()
+    {
+        Assert.Equal((423, "Apps.Locked", null), AppEndpoints.Describe("locked"));
+        Assert.Equal((429, "Apps.TooManyRequests", null), AppEndpoints.Describe("too_many_searches"));
+        Assert.Equal((503, "Apps.Unavailable", null), AppEndpoints.Describe("remote_error"));
     }
 
     [Fact]

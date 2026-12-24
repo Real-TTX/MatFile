@@ -22,7 +22,7 @@ public static class SearchEndpoints
             StorageRootService roots,
             ClaimsPrincipal user) =>
         {
-            var query = (request.Query ?? string.Empty).Trim();
+            var query = FileNames.Clean(request.Query);
 
             if (query.Length < SearchService.MinQueryLength)
             {

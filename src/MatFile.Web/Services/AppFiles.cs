@@ -1,11 +1,13 @@
 using System.Buffers.Text;
 using System.Diagnostics;
 using System.Globalization;
+using System.Security.Cryptography;
 using System.Text;
 using MatFile.Web.Api;
 using MatFile.Web.Data;
 using MatFile.Web.Storage;
 using Microsoft.AspNetCore.StaticFiles;
+using Microsoft.Extensions.Options;
 
 namespace MatFile.Web.Services;
 
@@ -60,13 +62,21 @@ public static class AppItemId
                && !path.Any(char.IsControl)
                && (path.Length == 0 || path.Split('/').All(segment => segment is not ("" or "." or "..")));
     }
+
+    /// <summary>
+    /// Führt die Kennung wieder genau zu diesem Eintrag? Nicht bei jedem Namen, den ein Linux-Server haben kann: "a\b.txt" liest sich hier wie
+    /// ein Ordner, und wer es löscht, träfe eine andere Datei.
+    /// </summary>
+    public static bool LeadsBack(long rootId, string path, string name)
+        => TryRead(Of(rootId, path), out _, out var read) && read == path && path[(path.LastIndexOf('/') + 1)..] == name;
 }
 
 /// <summary>
 /// Dateien und Ordner für Apps auf anderen Geräten (docs/APPS-API.md). Diese Klasse kennt die Formen der Schnittstelle, die Arbeit machen dieselben
 /// Dienste wie für die Seiten. Jeder Aufruf löst die Kennung neu auf und prüft die Rechte der Person an diesem Speicherort.
 /// </summary>
-public sealed class AppFiles(StorageRootService roots, FileOperationService operations, UploadService uploads, SearchService search)
+public sealed class AppFiles(
+    StorageRootService roots, FileOperationService operations, UploadService uploads, SearchService search, IOptions<FolderLists> lists)
 {
     /// <summary>So lange wartet das Löschen eines Ordners auf seinen Job, bevor die App selbst nachfragen muss.</summary>
     private static readonly TimeSpan DeleteWait = TimeSpan.FromSeconds(4);
@@ -113,19 +123,10 @@ public sealed class AppFiles(StorageRootService roots, FileOperationService oper
         }
 
         var (place, path) = await OpenAsync(caller, parentId);
-        StorageListing listing;
+        var key = new FolderLists.Key(place.Root.Id, place.Root.UpdateDate, path, sort, descending);
 
-        try
-        {
-            listing = await place.Provider.ListAsync(path, cancellationToken);
-        }
-        catch (StorageException exception) when (exception.Code == "not_found" && path.Length == 0)
-        {
-            // Fehlt der Speicherort selbst, ist er nicht gelöscht, sondern gerade nicht da.
-            throw StorageException.RootUnavailable(place.Root.Name);
-        }
-
-        var entries = Sorted(listing.Entries.Where(entry => !entry.IsHidden), sort, descending).ToList();
+        // Die erste Seite zeigt den Ordner, wie er jetzt ist; die weiteren gehören zu ihr und nicht zu einem anderen Stand.
+        var entries = (offset > 0 ? lists.Value.Find(key) : null) ?? await ReadAsync(place, key, (long)offset + limit, cancellationToken);
         var isOpen = !place.Provider.HasFixedEntries(path);
 
         return new AppListing(
@@ -135,6 +136,32 @@ public sealed class AppFiles(StorageRootService roots, FileOperationService oper
             offset,
             limit,
             Can(place.Rights, canAdd: isOpen, canChange: isOpen));
+    }
+
+    /// <summary>Alles, was in dem Ordner zu sehen ist, sortiert. Geht die Liste über diese Seite hinaus, wird sie für die nächsten aufgehoben.</summary>
+    private async Task<IReadOnlyList<StorageEntry>> ReadAsync(Place place, FolderLists.Key key, long shown, CancellationToken cancellationToken)
+    {
+        using var reading = lists.Value.Read(key);
+        StorageListing listing;
+
+        try
+        {
+            listing = await place.Provider.ListAsync(key.Path, cancellationToken);
+        }
+        catch (StorageException exception) when (exception.Code == "not_found")
+        {
+            throw await MissingAsync(place, key.Path, cancellationToken);
+        }
+
+        var entries = Sorted(
+            listing.Entries.Where(entry => !entry.IsHidden && AppItemId.LeadsBack(place.Root.Id, entry.Path, entry.Name)), key.Sort, key.Descending).ToList();
+
+        if (entries.Count > shown)
+        {
+            reading.Keep(entries);
+        }
+
+        return entries;
     }
 
     public async Task<AppItem> GetAsync(AppCaller caller, string id, CancellationToken cancellationToken)
@@ -176,6 +203,7 @@ public sealed class AppFiles(StorageRootService roots, FileOperationService oper
         AppCaller caller, string? query, string? parentId, int offset, int limit, CancellationToken cancellationToken)
     {
         (offset, limit) = Page(offset, limit);
+        query = FileNames.Clean(query);
         var places = new List<(Place Place, string Path)>();
         var isIncomplete = false;
 
@@ -201,7 +229,8 @@ public sealed class AppFiles(StorageRootService roots, FileOperationService oper
             }
         }
 
-        if (string.IsNullOrWhiteSpace(query) || places.Count == 0)
+        // Ein einzelner Buchstabe steht in fast jedem Namen: dafür läuft niemand durch alle Ordner.
+        if (query.Length < SearchService.MinQueryLength || places.Count == 0)
         {
             return new AppSearchPage([], 0, offset, limit, isIncomplete);
         }
@@ -210,7 +239,8 @@ public sealed class AppFiles(StorageRootService roots, FileOperationService oper
             caller.UserId, places.Select(p => new SearchService.SearchPlace(p.Place.Root.Id, p.Place.Provider, p.Path)).ToList(), query, cancellationToken);
 
         var names = places.ToDictionary(p => p.Place.Root.Id, p => p.Place.Root.Name);
-        var items = hits
+        var found = hits.Where(hit => AppItemId.LeadsBack(hit.RootId, hit.Hit.Path, hit.Hit.Name)).ToList();
+        var items = found
             .OrderByDescending(hit => hit.Hit.IsDirectory)
             .ThenBy(hit => hit.Hit.Name, Names)
             .ThenBy(hit => hit.RootId)
@@ -221,7 +251,7 @@ public sealed class AppFiles(StorageRootService roots, FileOperationService oper
                 new StorageEntry(hit.Hit.Name, hit.Hit.Path, hit.Hit.IsDirectory, hit.Hit.Size, hit.Hit.Modified)))
             .ToList();
 
-        return new AppSearchPage(items, hits.Count, offset, limit, isPartial || isIncomplete);
+        return new AppSearchPage(items, found.Count, offset, limit, isPartial || isIncomplete);
     }
 
     // ---------------------------------------------------------------- Ändern
@@ -241,7 +271,8 @@ public sealed class AppFiles(StorageRootService roots, FileOperationService oper
         var entry = await RequireEntryAsync(place, path, cancellationToken);
         var clean = CleanName(name);
 
-        if (path[(path.LastIndexOf('/') + 1)..] == clean)
+        // Auch wenn er dort anders zusammengesetzt ist: für die Person ist es derselbe.
+        if (FileNames.Composed(path[(path.LastIndexOf('/') + 1)..]) == clean)
         {
             return place.Item(entry);
         }
@@ -303,9 +334,43 @@ public sealed class AppFiles(StorageRootService roots, FileOperationService oper
     {
         var (place, path) = await OpenFolderAsync(caller, parentId, rights => rights.CanUpload, cancellationToken);
         var clean = CleanName(name);
+        var target = PathGuard.Combine(path, clean);
 
-        return place.Item(await NamingAsync(place, PathGuard.Combine(path, clean), () => uploads.SaveAtOnceAsync(
-            caller.UserId, place.Root.Id, path, clean, onConflict == AppNameConflict.Rename, body, length, AppContract.MaxSimpleUploadBytes, cancellationToken)));
+        try
+        {
+            return place.Item(await NamingAsync(place, target, () => uploads.SaveAtOnceAsync(
+                caller.UserId, place.Root.Id, path, clean, onConflict == AppNameConflict.Rename, body, length, AppContract.MaxSimpleUploadBytes, cancellationToken)));
+        }
+        catch (AppFileException exception) when (exception.Current is { Size: { } size } && size == length && place.Rights.CanDownload)
+        {
+            // Vielleicht ist es dieselbe Datei, und nur die Antwort auf den ersten Versuch ging verloren: an der Prüfsumme erkennt die App sie.
+            throw new AppFileException(exception.Code, exception.Field,
+                exception.Current with { Sha256 = await ChecksumAsync(place, target, size, cancellationToken) });
+        }
+    }
+
+    /// <summary>Null, wenn sich die Datei nicht lesen lässt oder doch anders groß ist.</summary>
+    private static async Task<string?> ChecksumAsync(Place place, string path, long size, CancellationToken cancellationToken)
+    {
+        try
+        {
+            await using var stream = await place.Provider.OpenReadAsync(path, cancellationToken: cancellationToken);
+            using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            var buffer = new byte[64 * 1024];
+            var total = 0L;
+
+            for (int read; total <= size && (read = await stream.ReadAsync(buffer, cancellationToken)) > 0;)
+            {
+                hash.AppendData(buffer, 0, read);
+                total += read;
+            }
+
+            return total == size ? Convert.ToHexStringLower(hash.GetHashAndReset()) : null;
+        }
+        catch (Exception exception) when (StorageFailure.CodeOf(exception) is not null)
+        {
+            return null;
+        }
     }
 
     public async Task<AppUploadState> BeginUploadAsync(AppCaller caller, AppUploadRequest request, CancellationToken cancellationToken)
@@ -415,15 +480,18 @@ public sealed class AppFiles(StorageRootService roots, FileOperationService oper
             return entry;
         }
 
-        // Ist der ganze Speicherort weg, ist die Datei nicht gelöscht - eine App würde sie sonst vergessen.
-        throw await place.Provider.IsAvailableAsync(cancellationToken)
+        throw await MissingAsync(place, path, cancellationToken);
+    }
+
+    /// <summary>Ist der ganze Speicherort weg, ist nichts darin gelöscht - eine App würde es sonst vergessen.</summary>
+    private static async Task<StorageException> MissingAsync(Place place, string path, CancellationToken cancellationToken)
+        => path.Length > 0 && await place.Provider.IsAvailableAsync(cancellationToken)
             ? StorageException.NotFound(path)
             : StorageException.RootUnavailable(place.Root.Name);
-    }
 
     private static string CleanName(string? name)
     {
-        var clean = (name ?? string.Empty).Trim();
+        var clean = FileNames.Clean(name);
 
         // 255 Bytes sind die Grenze der üblichen Dateisysteme unter Linux.
         return PathGuard.IsValidName(clean) && !clean.Any(char.IsControl) && Encoding.UTF8.GetByteCount(clean) <= 255

@@ -1,3 +1,5 @@
+using System.Collections.Concurrent;
+
 namespace MatFile.Web.Services;
 
 /// <summary>
@@ -7,6 +9,7 @@ namespace MatFile.Web.Services;
 public sealed class UploadLocks
 {
     private readonly Dictionary<string, Entry> _entries = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<long, DateTime> _refusals = new();
 
     private sealed class Entry
     {
@@ -45,6 +48,14 @@ public sealed class UploadLocks
         Leave(key, entry);
         return null;
     }
+
+    /// <summary>
+    /// Hat dieser Speicherort eben erst verweigert, eine Datei umzubenennen? Dann bekommt sie dort gleich ihren endgültigen Namen, statt jedes
+    /// Mal doppelt geschrieben zu werden. Nach einer Stunde wird es wieder versucht: das Recht kann dazugekommen sein.
+    /// </summary>
+    public bool RefusesRename(long rootId) => _refusals.TryGetValue(rootId, out var until) && DateTime.UtcNow < until;
+
+    public void RenameRefused(long rootId) => _refusals[rootId] = DateTime.UtcNow + TimeSpan.FromHours(1);
 
     private Entry Take(string key)
     {
