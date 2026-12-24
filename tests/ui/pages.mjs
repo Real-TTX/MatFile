@@ -1,8 +1,10 @@
 // Sieht sich jede Seite in vier Breiten an: nichts läuft seitlich über, nichts wirft Fehler, die Wege stimmen.
 // Dazu die Sicht eines Benutzers ohne Verwaltungsrechte.
 //
-//   node pages.mjs --base http://localhost:2223 --user admin --password admin [--shots ordner]
-import { api, base, check, finish, launch, login, picture, session } from './browser.mjs';
+//   node pages.mjs --base http://localhost:2223 --user admin --password admin --storage /storage/sample [--shots ordner]
+//
+// --storage ist ein Ordner auf dem Server; er bekommt für die Dauer der Prüfung einen eigenen Speicherort.
+import { api, base, check, finish, launch, login, picture, session, storage } from './browser.mjs';
 
 const SIZES = [
     { name: 'pc', width: 1440, height: 900 },
@@ -15,23 +17,36 @@ const PAGES = ['/', '/Admin/Users', '/Admin/Users/Edit', '/Admin/Roles', '/Admin
     '/Admin/Locations/Edit', '/Admin/Activity', '/Admin/System', '/Account/ChangePassword'];
 
 const browser = await launch();
+const place = `Ansicht ${Date.now() % 1000000}`;
+let rootId = 0;
+
+/** Legt den Speicherort an, dessen Dateien jede Größe zeigt, und gibt zurück, wie man ihn wieder entfernt. */
+async function addPlace() {
+    const { context, page, language } = await session(browser);
+    await login({ page, language });
+
+    const answer = await api(page, 'POST', '/api/roots', { name: place, type: 'Local', path: storage, isEnabled: true, sortOrder: 99, access: [] });
+    rootId = (await api(page, 'GET', '/api/fs/roots')).data.find(root => root.name === place)?.id;
+
+    if (!rootId) {
+        throw new Error(`Speicherort ${storage} lässt sich nicht anlegen: ${answer.status} ${answer.text}`);
+    }
+
+    return () => api(page, 'DELETE', `/api/roots/${rootId}`).finally(() => context.close());
+}
 
 async function look(size) {
     const tab = await session(browser, { ...size, language: size.name === 'pc' ? 'en' : 'de' });
     const { page, problems } = tab;
     await login(tab);
 
-    const roots = (await api(page, 'GET', '/api/fs/roots')).data;
-    const first = roots.find(root => root.type === 'Local') ?? roots[0];
-    const pages = first ? [...PAGES, `/?root=${first.id}&path=`] : PAGES;
-
-    for (const path of pages) {
+    for (const path of [...PAGES, `/Admin/Locations/Edit?id=${rootId}`, `/?root=${rootId}&path=`]) {
         await page.goto(base + path);
         await page.locator('h1, .mf-place, .mat-empty, .mf-row').first().waitFor();
 
         const over = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
         check(`${size.name}: ${path} passt in die Breite`, over <= 0, `${over} px zu breit`);
-        await picture(page, `${size.name}${path.replace(/\W+/g, '-')}`);
+        await picture(page, `${size.name}${path.replace(String(rootId), 'ort').replace(/\W+/g, '-')}`);
     }
 
     // Der Inhalt beginnt oben - auch dort, wo das Menü zur Schublade wird.
@@ -80,11 +95,15 @@ async function limited() {
     }
 }
 
+let removePlace = null;
+
 try {
+    removePlace = await addPlace();
     await Promise.all([...SIZES.map(look), limited()]);
 } catch (error) {
     check('Ablauf', false, error.message.split('\n').slice(0, 3).join(' | '));
 } finally {
+    await removePlace?.();
     await browser.close();
     finish();
 }

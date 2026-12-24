@@ -86,7 +86,7 @@ npm ci
 npm run browser      # einmalig: die Headless-Shell holen
 
 node files.mjs --base http://localhost:2223 --storage /storage/sample
-node pages.mjs --base http://localhost:2223 --shots .\bilder
+node pages.mjs --base http://localhost:2223 --storage /storage/sample --shots .\bilder
 ```
 
 | Skript | Prüft |
