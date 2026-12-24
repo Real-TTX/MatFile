@@ -43,11 +43,20 @@ public sealed class WebDavStorageProvider : IStorageProvider
 
     public StorageType StorageType => StorageType.WebDav;
 
+    /// <summary>So lange darf der Server für eine Auskunft brauchen.</summary>
+    public TimeSpan AnswerLimit { get; init; } = TimeSpan.FromSeconds(30);
+
+    /// <summary>
+    /// So lange darf er brauchen, wo er wirklich arbeitet: verschieben, löschen, eine Datei wegschreiben.
+    /// Beim Hochladen zählt nur Stillstand - wie lange die Datei unterwegs ist, hängt an ihrer Größe.
+    /// </summary>
+    public TimeSpan WorkLimit { get; init; } = TimeSpan.FromMinutes(5);
+
     private Uri Resolve(string? relativePath, bool asDirectory = false)
     {
         var normalized = PathGuard.Normalize(relativePath);
 
-        if (normalized.Split('/').Any(segment => segment is ".." or "."))
+        if (RemotePath.HasDotSegment(normalized))
         {
             throw StorageException.InvalidPath(normalized);
         }
@@ -64,36 +73,38 @@ public sealed class WebDavStorageProvider : IStorageProvider
     /// Schrägstrich per 301 um; HttpClient wirft dabei den Authorization-Header weg,
     /// deshalb bauen wir die Anfrage neu auf statt automatisch zu folgen.
     /// </summary>
+    /// <param name="limit">So lange wird auf die Antwort gewartet.</param>
+    /// <param name="content">Baut den Inhalt auf. Was sie bekommt, meldet einen Fortschritt und lässt die Zeit von vorn zählen.</param>
     private async Task<HttpResponseMessage> SendAsync(
-        HttpMethod method, Uri uri, string? depth, Func<HttpContent>? content, CancellationToken cancellationToken)
+        string method,
+        Uri uri,
+        TimeSpan limit,
+        CancellationToken cancellationToken,
+        Action<HttpRequestHeaders>? headers = null,
+        Func<Action, HttpContent>? content = null)
     {
         var target = uri;
 
         for (var redirect = 0; redirect < 3; redirect++)
         {
-            using var request = new HttpRequestMessage(method, target);
+            using var timer = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            using var request = new HttpRequestMessage(new HttpMethod(method), target);
 
-            if (depth is not null)
-            {
-                request.Headers.Add("Depth", depth);
-            }
-
-            if (content is not null)
-            {
-                request.Content = content();
-            }
+            headers?.Invoke(request.Headers);
+            request.Content = content?.Invoke(() => timer.CancelAfter(limit));
+            timer.CancelAfter(limit);
 
             HttpResponseMessage response;
 
             try
             {
-                response = await _client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+                response = await _client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timer.Token);
             }
             catch (HttpRequestException exception)
             {
                 throw new StorageException("connection_failed", exception.Message);
             }
-            catch (TaskCanceledException) when (!cancellationToken.IsCancellationRequested)
+            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
             {
                 throw new StorageException("connection_failed", "Timeout");
             }
@@ -113,6 +124,10 @@ public sealed class WebDavStorageProvider : IStorageProvider
         throw new StorageException("remote_error", "Too many redirects.");
     }
 
+    /// <summary>Fragt die Eigenschaften ab: "0" nur des Eintrags selbst, "1" auch von allem darin.</summary>
+    private Task<HttpResponseMessage> PropfindAsync(Uri uri, string depth, CancellationToken cancellationToken)
+        => SendAsync("PROPFIND", uri, AnswerLimit, cancellationToken, headers => headers.Add("Depth", depth), _ => PropfindBody());
+
     private static void EnsureSuccess(HttpResponseMessage response, string path)
     {
         if (response.IsSuccessStatusCode)
@@ -124,8 +139,8 @@ public sealed class WebDavStorageProvider : IStorageProvider
         {
             HttpStatusCode.NotFound => StorageException.NotFound(path),
             HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden => StorageException.AccessDenied(),
-            HttpStatusCode.Conflict or HttpStatusCode.PreconditionFailed or (HttpStatusCode)423 =>
-                StorageException.Conflict(path),
+            HttpStatusCode.Conflict or HttpStatusCode.PreconditionFailed => StorageException.Conflict(path),
+            HttpStatusCode.Locked => StorageException.Locked(path),
             HttpStatusCode.InsufficientStorage => StorageException.SpaceFull(),
             _ => new StorageException("remote_error", $"{(int)response.StatusCode} {response.ReasonPhrase}")
         };
@@ -135,7 +150,7 @@ public sealed class WebDavStorageProvider : IStorageProvider
     {
         try
         {
-            using var response = await SendAsync(new HttpMethod("PROPFIND"), _baseUri, "0", PropfindBody, cancellationToken);
+            using var response = await PropfindAsync(_baseUri, "0", cancellationToken);
             return response.IsSuccessStatusCode;
         }
         catch (StorageException)
@@ -161,13 +176,14 @@ public sealed class WebDavStorageProvider : IStorageProvider
         var normalized = PathGuard.Normalize(relativePath);
         var uri = Resolve(normalized, asDirectory: true);
 
-        using var response = await SendAsync(new HttpMethod("PROPFIND"), uri, "1", PropfindBody, cancellationToken);
+        using var response = await PropfindAsync(uri, "1", cancellationToken);
         EnsureSuccess(response, normalized);
 
         var document = XDocument.Parse(await response.Content.ReadAsStringAsync(cancellationToken));
         var entries = new List<StorageEntry>();
 
-        var selfPath = uri.AbsolutePath.TrimEnd('/');
+        // Verglichen wird ohne Verschlüsselung: Klammern schreibt der eine Server aus, der andere als %28.
+        var selfPath = Uri.UnescapeDataString(uri.AbsolutePath.TrimEnd('/'));
 
         foreach (var element in document.Descendants(Dav + "response"))
         {
@@ -180,7 +196,7 @@ public sealed class WebDavStorageProvider : IStorageProvider
             var absolute = new Uri(_baseUri, href).AbsolutePath.TrimEnd('/');
 
             // Der Ordner selbst steht auch in der Antwort und wird übersprungen.
-            if (string.Equals(absolute, selfPath, StringComparison.OrdinalIgnoreCase))
+            if (string.Equals(Uri.UnescapeDataString(absolute), selfPath, StringComparison.OrdinalIgnoreCase))
             {
                 continue;
             }
@@ -211,7 +227,7 @@ public sealed class WebDavStorageProvider : IStorageProvider
             return new StorageEntry(string.Empty, string.Empty, true, 0, DateTime.UtcNow);
         }
 
-        using var response = await SendAsync(new HttpMethod("PROPFIND"), Resolve(normalized), "0", PropfindBody, cancellationToken);
+        using var response = await PropfindAsync(Resolve(normalized), "0", cancellationToken);
 
         if (response.StatusCode == HttpStatusCode.NotFound)
         {
@@ -229,16 +245,41 @@ public sealed class WebDavStorageProvider : IStorageProvider
         }
 
         var name = normalized[(normalized.LastIndexOf('/') + 1)..];
-        return ToEntry(element, name, normalized);
+        var entry = ToEntry(element, name, normalized);
+
+        // Nennt der Server die Länge hier nicht, sähe die Datei leer aus - und würde auch so ausgeliefert.
+        return entry.IsDirectory || element.Descendants(Dav + "getcontentlength").Any(length => length.Value.Length > 0)
+            ? entry
+            : entry with { Size = await LengthAsync(normalized, cancellationToken) };
     }
 
-    public async Task<Stream> OpenReadAsync(string relativePath, CancellationToken cancellationToken = default)
+    private async Task<long> LengthAsync(string normalized, CancellationToken cancellationToken)
+    {
+        using var response = await SendAsync("HEAD", Resolve(normalized), AnswerLimit, cancellationToken);
+        return response.IsSuccessStatusCode ? response.Content.Headers.ContentLength ?? 0 : 0;
+    }
+
+    public async Task<Stream> OpenReadAsync(string relativePath, long start, CancellationToken cancellationToken = default)
     {
         var normalized = PathGuard.Normalize(relativePath);
-        var response = await SendAsync(HttpMethod.Get, Resolve(normalized), null, null, cancellationToken);
-        EnsureSuccess(response, normalized);
 
-        return await response.Content.ReadAsStreamAsync(cancellationToken);
+        var response = await SendAsync("GET", Resolve(normalized), AnswerLimit, cancellationToken,
+            headers => headers.Range = start > 0 ? new RangeHeaderValue(start, null) : null);
+
+        try
+        {
+            EnsureSuccess(response, normalized);
+            var stream = await response.Content.ReadAsStreamAsync(cancellationToken);
+
+            // Nicht jeder Server kennt Bereiche: dann kommt die ganze Datei, und der Anfang wird verworfen.
+            var isPart = response.StatusCode == HttpStatusCode.PartialContent && response.Content.Headers.ContentRange?.From == start;
+            return isPart ? stream : await stream.StartAtAsync(start, cancellationToken);
+        }
+        catch
+        {
+            response.Dispose();
+            throw;
+        }
     }
 
     public async Task<Stream> OpenWriteAsync(string relativePath, bool overwrite, CancellationToken cancellationToken = default)
@@ -253,7 +294,7 @@ public sealed class WebDavStorageProvider : IStorageProvider
         await EnsureParentAsync(normalized, cancellationToken);
 
         // Der Inhalt wird zwischengepuffert und beim Schließen als PUT gesendet.
-        return new UploadStream(this, Resolve(normalized), normalized);
+        return new UploadStream(this, Resolve(normalized), normalized, cancellationToken);
     }
 
     public async Task<StorageEntry> CreateDirectoryAsync(string relativePath, CancellationToken cancellationToken = default)
@@ -267,7 +308,7 @@ public sealed class WebDavStorageProvider : IStorageProvider
 
         await EnsureParentAsync(normalized, cancellationToken);
 
-        using var response = await SendAsync(new HttpMethod("MKCOL"), Resolve(normalized, true), null, null, cancellationToken);
+        using var response = await SendAsync("MKCOL", Resolve(normalized, true), AnswerLimit, cancellationToken);
         EnsureSuccess(response, normalized);
 
         return new StorageEntry(normalized[(normalized.LastIndexOf('/') + 1)..], normalized, true, 0, DateTime.UtcNow);
@@ -295,11 +336,12 @@ public sealed class WebDavStorageProvider : IStorageProvider
 
         await EnsureParentAsync(target, cancellationToken);
 
-        using var request = new HttpRequestMessage(new HttpMethod("MOVE"), Resolve(source));
-        request.Headers.Add("Destination", Resolve(target).AbsoluteUri);
-        request.Headers.Add("Overwrite", overwrite ? "T" : "F");
+        using var response = await SendAsync("MOVE", Resolve(source), WorkLimit, cancellationToken, headers =>
+        {
+            headers.Add("Destination", Resolve(target).AbsoluteUri);
+            headers.Add("Overwrite", overwrite ? "T" : "F");
+        });
 
-        using var response = await _client.SendAsync(request, cancellationToken);
         EnsureSuccess(response, target);
     }
 
@@ -312,7 +354,7 @@ public sealed class WebDavStorageProvider : IStorageProvider
             throw StorageException.InvalidPath(normalized);
         }
 
-        using var response = await SendAsync(HttpMethod.Delete, Resolve(normalized), null, null, cancellationToken);
+        using var response = await SendAsync("DELETE", Resolve(normalized), WorkLimit, cancellationToken);
         EnsureSuccess(response, normalized);
     }
 
@@ -333,7 +375,7 @@ public sealed class WebDavStorageProvider : IStorageProvider
 
             if (await GetAsync(current, cancellationToken) is null)
             {
-                using var response = await SendAsync(new HttpMethod("MKCOL"), Resolve(current, true), null, null, cancellationToken);
+                using var response = await SendAsync("MKCOL", Resolve(current, true), AnswerLimit, cancellationToken);
                 EnsureSuccess(response, current);
             }
         }
@@ -346,7 +388,8 @@ public sealed class WebDavStorageProvider : IStorageProvider
 
         long.TryParse(prop?.Element(Dav + "getcontentlength")?.Value, out var size);
 
-        var modified = DateTime.UtcNow;
+        // Ein unbekannter Stand bleibt immer derselbe - mit der Uhrzeit von jetzt sähe die Datei bei jedem Aufruf geändert aus.
+        var modified = DateTime.UnixEpoch;
         var lastModified = prop?.Element(Dav + "getlastmodified")?.Value;
 
         if (!string.IsNullOrEmpty(lastModified)
@@ -367,12 +410,14 @@ public sealed class WebDavStorageProvider : IStorageProvider
         private readonly string _path;
         private readonly string _tempFile;
         private readonly FileStream _buffer;
+        private readonly CancellationToken _cancellation;
 
-        public UploadStream(WebDavStorageProvider provider, Uri uri, string path)
+        public UploadStream(WebDavStorageProvider provider, Uri uri, string path, CancellationToken cancellation)
         {
             _provider = provider;
             _uri = uri;
             _path = path;
+            _cancellation = cancellation;
             _tempFile = Path.Combine(Path.GetTempPath(), $"matfile-dav-{Guid.NewGuid():N}.tmp");
             _buffer = new FileStream(_tempFile, FileMode.Create, FileAccess.ReadWrite, FileShare.None,
                 bufferSize: 64 * 1024, useAsync: true);
@@ -413,21 +458,16 @@ public sealed class WebDavStorageProvider : IStorageProvider
 
             _sent = true;
 
-            await _buffer.FlushAsync();
-            _buffer.Position = 0;
-
             try
             {
-                // Bei einer Umleitung wird der Inhalt neu aufgebaut, deshalb eine Fabrik.
-                HttpContent CreateContent()
-                {
-                    _buffer.Position = 0;
-                    var content = new StreamContent(_buffer);
-                    content.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
-                    return content;
-                }
+                // Wer mittendrin abgebrochen hat, will den halben Inhalt nicht auf dem Server haben.
+                // Was einmal unterwegs ist, kommt dagegen an - auch wenn inzwischen niemand mehr wartet.
+                _cancellation.ThrowIfCancellationRequested();
+                await _buffer.FlushAsync();
 
-                using var response = await _provider.SendAsync(HttpMethod.Put, _uri, null, CreateContent, CancellationToken.None);
+                using var response = await _provider.SendAsync("PUT", _uri, _provider.WorkLimit, CancellationToken.None,
+                    content: progress => new UploadContent(_buffer, progress));
+
                 EnsureSuccess(response, _path);
             }
             finally
@@ -447,6 +487,42 @@ public sealed class WebDavStorageProvider : IStorageProvider
             }
 
             base.Dispose(disposing);
+        }
+    }
+
+    /// <summary>Der Inhalt eines PUT, von vorn und mit einer Meldung nach jedem abgeschickten Block.</summary>
+    private sealed class UploadContent : HttpContent
+    {
+        private readonly FileStream _source;
+        private readonly Action _progress;
+
+        public UploadContent(FileStream source, Action progress)
+        {
+            _source = source;
+            _progress = progress;
+            Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
+        }
+
+        protected override async Task SerializeToStreamAsync(Stream stream, TransportContext? context, CancellationToken cancellationToken)
+        {
+            _source.Position = 0;
+            var block = new byte[64 * 1024];
+            int read;
+
+            while ((read = await _source.ReadAsync(block, cancellationToken)) > 0)
+            {
+                await stream.WriteAsync(block.AsMemory(0, read), cancellationToken);
+                _progress();
+            }
+        }
+
+        protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context)
+            => SerializeToStreamAsync(stream, context, CancellationToken.None);
+
+        protected override bool TryComputeLength(out long length)
+        {
+            length = _source.Length;
+            return true;
         }
     }
 }

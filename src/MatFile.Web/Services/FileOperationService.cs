@@ -217,7 +217,7 @@ public sealed class FileOperationService
         }
 
         return await _jobs.CreateAsync(_db, userId, JobType.Zip,
-            new JobPayload(rootId, paths, rootId, targetPath, targetName));
+            new JobPayload(rootId, paths, rootId, targetPath, targetName.Trim()));
     }
 
     public async Task<JobTask> EnqueueExtractAsync(long userId, long rootId, string path, string targetPath)
@@ -448,7 +448,8 @@ public sealed class FileOperationService
         var archivePath = payload.Paths[0];
         var archiveEntry = await access.Provider.GetAsync(archivePath, ct) ?? throw StorageException.NotFound(archivePath);
 
-        var folderName = Path.GetFileNameWithoutExtension(archiveEntry.Name);
+        // Aus "Projekt .zip" soll kein Ordner werden, dessen Name mit einem Leerzeichen endet - damit kommt nicht jeder Server zurecht.
+        var folderName = Path.GetFileNameWithoutExtension(archiveEntry.Name).Trim();
         var targetRoot = await UniquePathAsync(access.Provider, PathGuard.Combine(payload.TargetPath, folderName), ct);
 
         await access.Provider.CreateDirectoryAsync(targetRoot, ct);

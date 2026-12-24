@@ -72,6 +72,10 @@ public class StorageException : Exception
     public static StorageException Conflict(string path)
         => new("conflict", $"Target already exists: {path}");
 
+    /// <summary>Jemand anders hat die Datei gerade in Arbeit (WebDAV: 423).</summary>
+    public static StorageException Locked(string path)
+        => new("locked", $"Locked by somebody else: {path}");
+
     public static StorageException SpaceFull()
         => new("space_full", "No space left.");
 

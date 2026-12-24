@@ -25,6 +25,12 @@ public static class RemotePath
     }
 
     /// <summary>
+    /// Steht irgendwo "." oder ".."? Leerzeichen am Ende zählen nicht: mancher Server schneidet sie ab, und aus ".. " würde "..".
+    /// </summary>
+    public static bool HasDotSegment(string normalized)
+        => normalized.Split('/').Any(segment => segment.TrimEnd() is "." or "..");
+
+    /// <summary>
     /// Setzt Basispfad und relativen Pfad zusammen. Liefert false, sobald der
     /// relative Pfad ausbrechen würde.
     /// </summary>
@@ -34,7 +40,7 @@ public static class RemotePath
 
         var normalized = PathGuard.Normalize(relativePath);
 
-        if (normalized.Split('/').Any(segment => segment is ".." or "."))
+        if (HasDotSegment(normalized))
         {
             return false;
         }

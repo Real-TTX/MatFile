@@ -1,0 +1,354 @@
+using System.Collections.Concurrent;
+using System.Globalization;
+using System.Net;
+using System.Net.Sockets;
+using System.Text;
+
+namespace MatFile.Tests.Fixtures;
+
+/// <summary>
+/// Ein kleiner FTP-Server auf 127.0.0.1 mit Dateien im Speicher, nur mit passiven Datenverbindungen. Er listet wie vsftpd: im
+/// Unix-Format, ohne Sekunden, ohne Namen mit Punkt. Was echte Server nur selten tun, lässt sich vorschreiben: Befehle, die er
+/// nicht anbietet (<see cref="Features"/>), feste Antworten (<see cref="Answers"/>) und ein Upload, der am Ende scheitert.
+/// </summary>
+internal sealed class ScriptedFtpServer : IAsyncDisposable
+{
+    private readonly TcpListener _listener = new(IPAddress.Loopback, 0);
+    private readonly CancellationTokenSource _stop = new();
+    private readonly ConcurrentBag<TcpClient> _connections = [];
+    private readonly Task _accepting;
+    private long _sent;
+
+    /// <summary>Eine Datei oder ein Ordner (<see cref="Content"/> ist null).</summary>
+    public sealed record Entry(byte[]? Content, DateTime Modified);
+
+    public ScriptedFtpServer()
+    {
+        _listener.Start();
+        _accepting = AcceptAsync();
+    }
+
+    public int Port => ((IPEndPoint)_listener.LocalEndpoint).Port;
+
+    /// <summary>Alles, was es gibt, nach vollem Pfad ohne Schrägstrich am Ende. Die Wurzel gibt es immer.</summary>
+    public ConcurrentDictionary<string, Entry> Entries { get; } = new();
+
+    /// <summary>Was der Server unter FEAT nennt und kann; mit MLST listet er im Maschinenformat, sonst wie <c>ls -l</c>.</summary>
+    public HashSet<string> Features { get; } = ["SIZE", "MDTM", "REST STREAM", "EPSV", "UTF8"];
+
+    /// <summary>Feste Antworten statt der eigenen, etwa <c>["MKD"] = "550 Permission denied."</c>. Der Befehl bleibt dann ohne Wirkung.</summary>
+    public ConcurrentDictionary<string, string> Answers { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>Die Antwort nach dem letzten Byte eines Uploads (sonst 226); leer: es kommt keine.</summary>
+    public string? StoreAnswer { get; set; }
+
+    /// <summary>So viele Bytes eines Uploads behält der Server, wie auf einer vollen Platte. Den Rest liest er noch - oder nicht, mit <see cref="StoreBreaksOff"/>.</summary>
+    public int StoreLimit { get; set; } = int.MaxValue;
+
+    /// <summary>Am <see cref="StoreLimit"/> schließt der Server die Datenverbindung sofort.</summary>
+    public bool StoreBreaksOff { get; set; }
+
+    /// <summary>Alle Befehle, die ankamen, ohne Argumente.</summary>
+    public ConcurrentQueue<string> Commands { get; } = new();
+
+    /// <summary>So viele Bytes gingen über die Datenverbindungen hinaus.</summary>
+    public long Sent => Interlocked.Read(ref _sent);
+
+    public byte[]? ContentOf(string path) => Entries.TryGetValue(path, out var entry) ? entry.Content : null;
+
+    public void AddFile(string path, byte[] content, DateTime? modified = null)
+        => Entries[path] = new(content, modified ?? DateTime.UtcNow);
+
+    public void AddFolder(string path) => Entries[path] = new(null, DateTime.UtcNow);
+
+    public async ValueTask DisposeAsync()
+    {
+        await _stop.CancelAsync();
+        _listener.Stop();
+
+        foreach (var connection in _connections)
+        {
+            connection.Dispose();
+        }
+
+        await _accepting;
+        _stop.Dispose();
+    }
+
+    private async Task AcceptAsync()
+    {
+        try
+        {
+            while (true)
+            {
+                var connection = await _listener.AcceptTcpClientAsync(_stop.Token);
+                _connections.Add(connection);
+                _ = ServeAsync(connection);
+            }
+        }
+        catch (Exception exception) when (exception is OperationCanceledException or SocketException or ObjectDisposedException)
+        {
+            // Der Test ist vorbei.
+        }
+    }
+
+    private async Task ServeAsync(TcpClient connection)
+    {
+        try
+        {
+            using (connection)
+            {
+                await new Session(this, connection).RunAsync(_stop.Token);
+            }
+        }
+        catch (Exception exception) when (exception is IOException or SocketException or OperationCanceledException or ObjectDisposedException)
+        {
+            // Die Gegenseite hat aufgelegt.
+        }
+    }
+
+    private bool IsFolder(string path) => path == "/" || (Entries.TryGetValue(path, out var entry) && entry.Content is null);
+
+    private IEnumerable<KeyValuePair<string, Entry>> ChildrenOf(string folder)
+        => Entries.Where(entry => ParentOf(entry.Key) == folder).OrderBy(entry => entry.Key, StringComparer.Ordinal);
+
+    private static string ParentOf(string path) => path.LastIndexOf('/') is > 0 and var cut ? path[..cut] : "/";
+
+    private static string NameOf(string path) => path[(path.LastIndexOf('/') + 1)..];
+
+    /// <summary>Eine angemeldete Verbindung mit ihrem Ordner, ihrer Datenverbindung und dem, was der letzte Befehl vorbereitet hat.</summary>
+    private sealed class Session(ScriptedFtpServer server, TcpClient connection)
+    {
+        private readonly StreamReader _reader = new(connection.GetStream(), new UTF8Encoding(false));
+        private readonly Stream _output = connection.GetStream();
+        private string _folder = "/";
+        private string? _renameFrom;
+        private long _restart;
+        private TcpListener? _passive;
+
+        public async Task RunAsync(CancellationToken stop)
+        {
+            await SayAsync("220 Bereit.");
+
+            while (await _reader.ReadLineAsync(stop) is { } line)
+            {
+                var cut = line.IndexOf(' ');
+                var command = (cut < 0 ? line : line[..cut]).ToUpperInvariant();
+                var argument = cut < 0 ? string.Empty : line[(cut + 1)..];
+                server.Commands.Enqueue(command);
+
+                if (server.Answers.TryGetValue(command, out var answer))
+                {
+                    await SayAsync(answer);
+                    continue;
+                }
+
+                await HandleAsync(command, argument, stop);
+
+                if (command == "QUIT")
+                {
+                    return;
+                }
+            }
+        }
+
+        private Task SayAsync(string line) => _output.WriteAsync(Encoding.UTF8.GetBytes(line + "\r\n")).AsTask();
+
+        private string Resolve(string argument)
+        {
+            var path = argument.StartsWith('/') ? argument : $"{_folder.TrimEnd('/')}/{argument}";
+            return path.Length > 1 ? path.TrimEnd('/') : "/";
+        }
+
+        private Task HandleAsync(string command, string argument, CancellationToken stop) => command switch
+        {
+            "USER" => SayAsync("331 Kennwort?"),
+            "PASS" => SayAsync("230 Angemeldet."),
+            "SYST" => SayAsync("215 UNIX Type: L8"),
+            "FEAT" => SayAsync($"211-Features:\r\n{string.Concat(server.Features.Select(name => $" {name}\r\n"))}211 End"),
+            "OPTS" or "TYPE" or "NOOP" => SayAsync("200 Ok."),
+            "PWD" => SayAsync($"257 \"{_folder}\""),
+            "CWD" => EnterAsync(Resolve(argument)),
+            "EPSV" => ListenAsync(),
+            "LIST" or "NLST" or "MLSD" => ListAsync(command, Resolve(argument), stop),
+            "MLST" when server.Features.Contains("MLST") => DescribeAsync(Resolve(argument)),
+            "SIZE" when server.Features.Contains("SIZE") => server.ContentOf(Resolve(argument)) is { } content
+                ? SayAsync($"213 {content.Length}")
+                : SayAsync("550 Could not get file size."),
+            "MDTM" when server.Features.Contains("MDTM") => server.ContentOf(Resolve(argument)) is not null
+                ? SayAsync($"213 {server.Entries[Resolve(argument)].Modified:yyyyMMddHHmmss}")
+                : SayAsync("550 Could not get file modification time."),
+            "REST" when server.Features.Contains("REST STREAM") => RestartAsync(long.Parse(argument, CultureInfo.InvariantCulture)),
+            "RETR" => SendFileAsync(Resolve(argument), stop),
+            "STOR" => ReceiveFileAsync(Resolve(argument), stop),
+            "MKD" => ChangeAsync(!server.Entries.ContainsKey(Resolve(argument)), () => server.AddFolder(Resolve(argument)), "257 Angelegt."),
+            "DELE" => ChangeAsync(server.ContentOf(Resolve(argument)) is not null, () => server.Entries.TryRemove(Resolve(argument), out _)),
+            "RMD" => ChangeAsync(
+                server.Entries.ContainsKey(Resolve(argument)) && !server.ChildrenOf(Resolve(argument)).Any(),
+                () => server.Entries.TryRemove(Resolve(argument), out _)),
+            "RNFR" => ChangeAsync(server.Entries.ContainsKey(Resolve(argument)), () => _renameFrom = Resolve(argument), "350 Und wohin?"),
+            "RNTO" => ChangeAsync(_renameFrom is not null, () => Rename(_renameFrom!, Resolve(argument))),
+            "QUIT" => SayAsync("221 Bis bald."),
+            _ => SayAsync("502 Kenne ich nicht.")
+        };
+
+        private Task ChangeAsync(bool possible, Action change, string answer = "250 Erledigt.")
+        {
+            if (!possible)
+            {
+                return SayAsync("550 Geht nicht.");
+            }
+
+            change();
+            return SayAsync(answer);
+        }
+
+        private Task EnterAsync(string path) => ChangeAsync(server.IsFolder(path), () => _folder = path);
+
+        private Task RestartAsync(long position)
+        {
+            _restart = position;
+            return SayAsync("350 Ab dort.");
+        }
+
+        private void Rename(string from, string to)
+        {
+            foreach (var (path, entry) in server.Entries.Where(entry => entry.Key == from || entry.Key.StartsWith(from + "/", StringComparison.Ordinal)).ToList())
+            {
+                server.Entries.TryRemove(path, out _);
+                server.Entries[to + path[from.Length..]] = entry;
+            }
+
+            _renameFrom = null;
+        }
+
+        private Task ListenAsync()
+        {
+            _passive?.Stop();
+            _passive = new TcpListener(IPAddress.Loopback, 0);
+            _passive.Start();
+            return SayAsync($"229 Entering Extended Passive Mode (|||{((IPEndPoint)_passive.LocalEndpoint).Port}|)");
+        }
+
+        private async Task TransferAsync(Func<Stream, Task> work, Func<string?> answer, CancellationToken stop)
+        {
+            if (_passive is null)
+            {
+                await SayAsync("425 Erst EPSV.");
+                return;
+            }
+
+            using (var data = await _passive.AcceptTcpClientAsync(stop))
+            {
+                _passive.Stop();
+                _passive = null;
+                await SayAsync("150 Los.");
+
+                try
+                {
+                    await work(data.GetStream());
+                }
+                catch (IOException)
+                {
+                    await SayAsync("426 Datenverbindung abgerissen.");
+                    return;
+                }
+            }
+
+            if (answer() is { } line)
+            {
+                await SayAsync(line);
+            }
+        }
+
+        private Task ListAsync(string command, string folder, CancellationToken stop) => TransferAsync(
+            async stream =>
+            {
+                foreach (var (path, entry) in server.ChildrenOf(folder).Where(entry => !NameOf(entry.Key).StartsWith('.')))
+                {
+                    var line = command switch
+                    {
+                        "NLST" => path,
+                        "MLSD" => $"{Facts(entry)} {NameOf(path)}",
+                        _ => UnixLine(entry, NameOf(path))
+                    };
+
+                    await stream.WriteAsync(Encoding.UTF8.GetBytes(line + "\r\n"), stop);
+                }
+            },
+            () => "226 Fertig.",
+            stop);
+
+        private Task DescribeAsync(string path) => server.Entries.TryGetValue(path, out var entry)
+            ? SayAsync($"250-Bitte:\r\n {Facts(entry)} {path}\r\n250 End")
+            : SayAsync("550 Gibt es nicht.");
+
+        private static string Facts(Entry entry) => entry.Content is null
+            ? $"type=dir;modify={entry.Modified:yyyyMMddHHmmss};"
+            : $"type=file;size={entry.Content.Length};modify={entry.Modified:yyyyMMddHHmmss};";
+
+        /// <summary>Wie <c>ls -l</c>: neuere Einträge mit Uhrzeit ohne Sekunden, ältere mit dem Jahr.</summary>
+        private static string UnixLine(Entry entry, string name)
+        {
+            var time = entry.Modified.ToString(
+                entry.Modified > DateTime.UtcNow.AddDays(-180) ? "MMM dd HH:mm" : "MMM dd  yyyy", CultureInfo.InvariantCulture);
+
+            return entry.Content is null
+                ? $"drwxr-xr-x    2 ftp      ftp          4096 {time} {name}"
+                : $"-rw-r--r--    1 ftp      ftp      {entry.Content.Length,8} {time} {name}";
+        }
+
+        private async Task SendFileAsync(string path, CancellationToken stop)
+        {
+            var from = (int)_restart;
+            _restart = 0;
+
+            if (server.ContentOf(path) is not { } content)
+            {
+                await SayAsync("550 Gibt es nicht.");
+                return;
+            }
+
+            await TransferAsync(
+                async stream =>
+                {
+                    for (var position = from; position < content.Length;)
+                    {
+                        var block = content.AsMemory(position, Math.Min(16 * 1024, content.Length - position));
+                        await stream.WriteAsync(block, stop);
+                        Interlocked.Add(ref server._sent, block.Length);
+                        position += block.Length;
+                    }
+                },
+                () => "226 Fertig.",
+                stop);
+        }
+
+        private Task ReceiveFileAsync(string path, CancellationToken stop) => TransferAsync(
+            async stream =>
+            {
+                var kept = new MemoryStream();
+                var block = new byte[16 * 1024];
+                int read;
+
+                while ((read = await stream.ReadAsync(block, stop)) > 0)
+                {
+                    kept.Write(block, 0, Math.Min(read, server.StoreLimit - (int)kept.Length));
+
+                    if (server.StoreBreaksOff && kept.Length == server.StoreLimit)
+                    {
+                        break;
+                    }
+                }
+
+                server.AddFile(path, kept.ToArray());
+            },
+            () => server.StoreAnswer switch
+            {
+                null => "226 Fertig.",
+                "" => null,
+                var answer => answer
+            },
+            stop);
+    }
+}

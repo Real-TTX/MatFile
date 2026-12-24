@@ -17,6 +17,12 @@ public sealed class SftpStorageProvider : IStorageProvider, IPermissionStorage, 
     private readonly string? _password;
     private readonly ConnectionPool<SftpClient>? _pool;
 
+    /// <summary>
+    /// So lange wartet ein Aufruf auf die Antwort des Servers. SSH.NET wartet von sich aus ohne Ende - auf einer Leitung,
+    /// die still abgerissen ist, also bis der Kernel aufgibt.
+    /// </summary>
+    private static readonly TimeSpan AnswerLimit = TimeSpan.FromSeconds(30);
+
     public SftpStorageProvider(
         StorageRoot root,
         ConnectionSettings settings,
@@ -40,7 +46,7 @@ public sealed class SftpStorageProvider : IStorageProvider, IPermissionStorage, 
         if (_pool is null)
         {
             // Ohne Pool (Verbindungstest) bleibt es beim Wegwerfclient.
-            return new ConnectionPool<SftpClient>(c => c.IsConnected, c => c.Dispose()).Rent("einmalig", CreateClient);
+            return new ConnectionPool<SftpClient>(c => c.IsConnected, c => c.Dispose(), perKey: 0).Rent("einmalig", CreateClient);
         }
 
         var key = ConnectionPool<SftpClient>.KeyOf(
@@ -48,6 +54,47 @@ public sealed class SftpStorageProvider : IStorageProvider, IPermissionStorage, 
             _settings.Username, _password);
 
         return _pool.Rent(key, CreateClient);
+    }
+
+    /// <summary>
+    /// Führt einen Aufruf mit einer geliehenen Verbindung aus. Nach einer Zeitüberschreitung gilt sie als kaputt: sie zählt
+    /// weiter als verbunden, und der nächste Aufruf wartete auf ihr genauso lange.
+    /// </summary>
+    private T Use<T>(Func<SftpClient, T> work)
+    {
+        using var lease = Connect();
+
+        try
+        {
+            return work(lease.Client);
+        }
+        catch (SshOperationTimeoutException exception)
+        {
+            lease.Broken = true;
+            throw new StorageException("connection_failed", exception.Message);
+        }
+    }
+
+    /// <summary>Wie <see cref="Use{T}"/>, nur behält der Strom die Verbindung, bis er geschlossen wird.</summary>
+    private Stream Open(Func<SftpClient, Stream> open)
+    {
+        var lease = Connect();
+
+        try
+        {
+            return new ClientStream(lease, open(lease.Client));
+        }
+        catch (SshOperationTimeoutException exception)
+        {
+            lease.Broken = true;
+            lease.Dispose();
+            throw new StorageException("connection_failed", exception.Message);
+        }
+        catch
+        {
+            lease.Dispose();
+            throw;
+        }
     }
 
     private SftpClient CreateClient()
@@ -61,7 +108,8 @@ public sealed class SftpStorageProvider : IStorageProvider, IPermissionStorage, 
             Timeout = TimeSpan.FromSeconds(15)
         };
 
-        var client = new SftpClient(info);
+        // Das Lebenszeichen hält die Leitung auch dort offen, wo ein Router stille Verbindungen vergisst.
+        var client = new SftpClient(info) { OperationTimeout = AnswerLimit, KeepAliveInterval = TimeSpan.FromSeconds(30) };
 
         try
         {
@@ -90,9 +138,7 @@ public sealed class SftpStorageProvider : IStorageProvider, IPermissionStorage, 
     {
         try
         {
-            using var lease = Connect();
-            var client = lease.Client;
-            return Task.FromResult(client.Exists(_basePath.Length == 0 ? "/" : _basePath));
+            return Task.FromResult(Use(client => client.Exists(_basePath.Length == 0 ? "/" : _basePath)));
         }
         catch (StorageException)
         {
@@ -105,17 +151,12 @@ public sealed class SftpStorageProvider : IStorageProvider, IPermissionStorage, 
         var normalized = PathGuard.Normalize(relativePath);
         var remote = Resolve(normalized);
 
-        using var lease = Connect();
-        var client = lease.Client;
-
-        if (!client.Exists(remote))
-        {
-            throw StorageException.NotFound(normalized);
-        }
+        var files = Use(client => client.Exists(remote) ? client.ListDirectory(remote).ToList() : null)
+                    ?? throw StorageException.NotFound(normalized);
 
         var entries = new List<StorageEntry>();
 
-        foreach (var file in client.ListDirectory(remote))
+        foreach (var file in files)
         {
             cancellationToken.ThrowIfCancellationRequested();
 
@@ -124,7 +165,7 @@ public sealed class SftpStorageProvider : IStorageProvider, IPermissionStorage, 
                 continue;
             }
 
-            entries.Add(ToEntry(file, PathGuard.Combine(normalized, file.Name)));
+            entries.Add(ToEntry(file, PathGuard.Combine(normalized, file.Name), file.Name));
         }
 
         var sorted = entries
@@ -140,32 +181,16 @@ public sealed class SftpStorageProvider : IStorageProvider, IPermissionStorage, 
         var normalized = PathGuard.Normalize(relativePath);
         var remote = Resolve(normalized);
 
-        using var lease = Connect();
-        var client = lease.Client;
-
-        if (!client.Exists(remote))
-        {
-            return Task.FromResult<StorageEntry?>(null);
-        }
-
-        return Task.FromResult<StorageEntry?>(ToEntry(client.Get(remote), normalized));
+        return Task.FromResult(Use(client => client.Exists(remote) ? ToEntry(client.Get(remote), normalized, NameOf(normalized)) : null));
     }
 
-    public Task<Stream> OpenReadAsync(string relativePath, CancellationToken cancellationToken = default)
+    public Task<Stream> OpenReadAsync(string relativePath, long start, CancellationToken cancellationToken = default)
     {
         var normalized = PathGuard.Normalize(relativePath);
         var remote = Resolve(normalized);
 
-        var lease = Connect();
-
-        if (!lease.Client.Exists(remote))
-        {
-            lease.Dispose();
-            throw StorageException.NotFound(normalized);
-        }
-
-        // Der Strom hält die Verbindung, solange gelesen wird, und gibt sie danach zurück.
-        return Task.FromResult<Stream>(new ClientStream(lease, lease.Client.OpenRead(remote)));
+        return Open(client => client.Exists(remote) ? client.OpenRead(remote) : throw StorageException.NotFound(normalized))
+            .StartAtAsync(start, cancellationToken);
     }
 
     public Task<Stream> OpenWriteAsync(string relativePath, bool overwrite, CancellationToken cancellationToken = default)
@@ -173,17 +198,16 @@ public sealed class SftpStorageProvider : IStorageProvider, IPermissionStorage, 
         var normalized = PathGuard.Normalize(relativePath);
         var remote = Resolve(normalized);
 
-        var lease = Connect();
-
-        if (!overwrite && lease.Client.Exists(remote))
+        return Task.FromResult(Open(client =>
         {
-            lease.Dispose();
-            throw StorageException.Conflict(normalized);
-        }
+            if (!overwrite && client.Exists(remote))
+            {
+                throw StorageException.Conflict(normalized);
+            }
 
-        EnsureParent(lease.Client, normalized);
-
-        return Task.FromResult<Stream>(new ClientStream(lease, lease.Client.Create(remote)));
+            EnsureParent(client, normalized);
+            return client.Create(remote);
+        }));
     }
 
     public Task<StorageEntry> CreateDirectoryAsync(string relativePath, CancellationToken cancellationToken = default)
@@ -191,18 +215,18 @@ public sealed class SftpStorageProvider : IStorageProvider, IPermissionStorage, 
         var normalized = PathGuard.Normalize(relativePath);
         var remote = Resolve(normalized);
 
-        using var lease = Connect();
-        var client = lease.Client;
-
-        if (client.Exists(remote))
+        return Task.FromResult(Use(client =>
         {
-            throw StorageException.Conflict(normalized);
-        }
+            if (client.Exists(remote))
+            {
+                throw StorageException.Conflict(normalized);
+            }
 
-        EnsureParent(client, normalized);
-        client.CreateDirectory(remote);
+            EnsureParent(client, normalized);
+            client.CreateDirectory(remote);
 
-        return Task.FromResult(ToEntry(client.Get(remote), normalized));
+            return ToEntry(client.Get(remote), normalized, NameOf(normalized));
+        }));
     }
 
     public Task<StorageEntry> RenameAsync(string relativePath, string newName, CancellationToken cancellationToken = default)
@@ -215,53 +239,41 @@ public sealed class SftpStorageProvider : IStorageProvider, IPermissionStorage, 
         var normalized = PathGuard.Normalize(relativePath);
         var targetPath = PathGuard.Combine(PathGuard.GetParent(normalized), newName);
 
-        using var lease = Connect();
-        var client = lease.Client;
-
-        var source = Resolve(normalized);
-        var target = Resolve(targetPath);
-
-        if (!client.Exists(source))
+        return Task.FromResult(Use(client =>
         {
-            throw StorageException.NotFound(normalized);
-        }
+            var entry = Move(client, normalized, targetPath, overwrite: false);
+            var target = Resolve(targetPath);
 
-        if (client.Exists(target))
-        {
-            throw StorageException.Conflict(targetPath);
-        }
-
-        client.RenameFile(source, target);
-        return Task.FromResult(ToEntry(client.Get(target), targetPath));
+            // Ein Link ins Leere lässt sich umbenennen, aber nicht nachsehen.
+            return ToEntry(client.Exists(target) ? client.Get(target) : entry, targetPath, newName);
+        }));
     }
 
     public Task MoveAsync(string sourcePath, string targetPath, bool overwrite, CancellationToken cancellationToken = default)
     {
-        using var lease = Connect();
-        var client = lease.Client;
+        Use(client => Move(client, PathGuard.Normalize(sourcePath), PathGuard.Normalize(targetPath), overwrite));
+        return Task.CompletedTask;
+    }
 
-        var source = Resolve(sourcePath);
+    private ISftpFile Move(SftpClient client, string sourcePath, string targetPath, bool overwrite)
+    {
+        var entry = Find(client, sourcePath) ?? throw StorageException.NotFound(sourcePath);
         var target = Resolve(targetPath);
-
-        if (!client.Exists(source))
-        {
-            throw StorageException.NotFound(PathGuard.Normalize(sourcePath));
-        }
 
         if (client.Exists(target))
         {
             if (!overwrite)
             {
-                throw StorageException.Conflict(PathGuard.Normalize(targetPath));
+                throw StorageException.Conflict(targetPath);
             }
 
-            Remove(client, target);
+            Remove(client, targetPath);
         }
 
-        EnsureParent(client, PathGuard.Normalize(targetPath));
-        client.RenameFile(source, target);
+        EnsureParent(client, targetPath);
+        entry.MoveTo(target);
 
-        return Task.CompletedTask;
+        return entry;
     }
 
     public Task DeleteAsync(string relativePath, CancellationToken cancellationToken = default)
@@ -273,16 +285,7 @@ public sealed class SftpStorageProvider : IStorageProvider, IPermissionStorage, 
             throw StorageException.InvalidPath(normalized);
         }
 
-        using var lease = Connect();
-        var client = lease.Client;
-        var remote = Resolve(normalized);
-
-        if (!client.Exists(remote))
-        {
-            throw StorageException.NotFound(normalized);
-        }
-
-        Remove(client, remote);
+        Use(client => Remove(client, normalized));
         return Task.CompletedTask;
     }
 
@@ -290,11 +293,9 @@ public sealed class SftpStorageProvider : IStorageProvider, IPermissionStorage, 
 
     public Task<StorageSpace?> GetSpaceAsync(CancellationToken cancellationToken = default)
     {
-        using var lease = Connect();
-
         try
         {
-            var info = lease.Client.GetStatus(_basePath.Length == 0 ? "/" : _basePath);
+            var info = Use(client => client.GetStatus(_basePath.Length == 0 ? "/" : _basePath));
             var block = (long)info.BlockSize;
 
             return Task.FromResult<StorageSpace?>(new StorageSpace(
@@ -315,15 +316,7 @@ public sealed class SftpStorageProvider : IStorageProvider, IPermissionStorage, 
         var normalized = PathGuard.Normalize(relativePath);
         var remote = Resolve(normalized);
 
-        using var lease = Connect();
-        var client = lease.Client;
-
-        if (!client.Exists(remote))
-        {
-            throw StorageException.NotFound(normalized);
-        }
-
-        var file = client.Get(remote);
+        var file = Use(client => client.Exists(remote) ? client.Get(remote) : throw StorageException.NotFound(normalized));
 
         var mode = PermissionMode.FromParts(
             file.OwnerCanRead, file.OwnerCanWrite, file.OwnerCanExecute,
@@ -340,18 +333,19 @@ public sealed class SftpStorageProvider : IStorageProvider, IPermissionStorage, 
         var normalized = PathGuard.Normalize(relativePath);
         var remote = Resolve(normalized);
 
-        using var lease = Connect();
-        var client = lease.Client;
-
-        if (!client.Exists(remote))
-        {
-            throw StorageException.NotFound(normalized);
-        }
-
         try
         {
-            // SSH.NET erwartet die Oktalschreibweise als Zahl, also 700 statt 448.
-            client.ChangePermissions(remote, short.Parse(PermissionMode.ToText(mode)));
+            Use(client =>
+            {
+                if (!client.Exists(remote))
+                {
+                    throw StorageException.NotFound(normalized);
+                }
+
+                // SSH.NET erwartet die Oktalschreibweise als Zahl, also 700 statt 448.
+                client.ChangePermissions(remote, short.Parse(PermissionMode.ToText(mode)));
+                return true;
+            });
         }
         catch (SftpPermissionDeniedException)
         {
@@ -363,28 +357,54 @@ public sealed class SftpStorageProvider : IStorageProvider, IPermissionStorage, 
 
     // ---------------------------------------------------------------- Hilfen
 
-    private static void Remove(SftpClient client, string remote)
+    /// <summary>
+    /// Der Eintrag selbst, auch wenn er ein Link ist. Wo SSH.NET einen Pfad bekommt, folgt es ihm bis ans Ziel: löschen oder
+    /// umbenennen träfe dann, worauf der Link zeigt. Nur was aus einer Liste kommt, trägt noch den eigenen Pfad.
+    /// </summary>
+    private ISftpFile? Find(SftpClient client, string normalized)
     {
-        var entry = client.Get(remote);
+        var folder = Resolve(PathGuard.GetParent(normalized));
+        var remote = Resolve(normalized);
+        var name = NameOf(normalized);
 
-        if (!entry.IsDirectory)
+        if (normalized.Length == 0 || !client.Exists(folder))
         {
-            client.DeleteFile(remote);
-            return;
+            return null;
         }
 
-        foreach (var child in client.ListDirectory(remote))
+        // Führt der Pfad dorthin, wo er steht, ist er kein Link. Das spart die Liste eines Ordners mit Tausenden Dateien.
+        if (client.Exists(remote)
+            && client.Get(remote) is var entry
+            && entry.FullName == $"{client.Get(folder).FullName.TrimEnd('/')}/{name}")
         {
-            if (child.Name is "." or "..")
-            {
-                continue;
-            }
-
-            Remove(client, child.FullName);
+            return entry;
         }
 
-        client.DeleteDirectory(remote);
+        return client.ListDirectory(folder).FirstOrDefault(file => file.Name == name);
     }
+
+    private bool Remove(SftpClient client, string normalized)
+    {
+        Remove(client, Find(client, normalized) ?? throw StorageException.NotFound(normalized));
+        return true;
+    }
+
+    private static void Remove(SftpClient client, ISftpFile entry)
+    {
+        // Ein Link gilt hier nicht als Ordner. Manche Server beschreiben in der Liste aber schon das Ziel -
+        // dann führt der Pfad woandershin, und der Inhalt dort geht niemanden etwas an.
+        if (entry.IsDirectory && client.Get(entry.FullName).FullName == entry.FullName)
+        {
+            foreach (var child in client.ListDirectory(entry.FullName).Where(file => file.Name is not ("." or "..")))
+            {
+                Remove(client, child);
+            }
+        }
+
+        entry.Delete();
+    }
+
+    private static string NameOf(string normalized) => normalized[(normalized.LastIndexOf('/') + 1)..];
 
     /// <summary>Legt fehlende Ordner oberhalb des Ziels an.</summary>
     private void EnsureParent(SftpClient client, string normalized)
@@ -411,13 +431,14 @@ public sealed class SftpStorageProvider : IStorageProvider, IPermissionStorage, 
         }
     }
 
-    private static StorageEntry ToEntry(ISftpFile file, string relativePath) => new(
-        file.Name,
+    /// <param name="name">Der eigene Name: nach einem Link nennt SSH.NET sonst den des Ziels.</param>
+    private static StorageEntry ToEntry(ISftpFile file, string relativePath, string name) => new(
+        name,
         relativePath,
         file.IsDirectory,
         file.IsDirectory ? 0 : file.Length,
         file.LastWriteTimeUtc,
-        file.Name.StartsWith('.'),
+        name.StartsWith('.'),
         file.IsSymbolicLink);
 
     /// <summary>
@@ -447,20 +468,55 @@ public sealed class SftpStorageProvider : IStorageProvider, IPermissionStorage, 
         }
 
         public override void Flush() => _inner.Flush();
-        public override int Read(byte[] buffer, int offset, int count) => _inner.Read(buffer, offset, count);
+        public override int Read(byte[] buffer, int offset, int count) => Guarded(() => _inner.Read(buffer, offset, count));
         public override long Seek(long offset, SeekOrigin origin) => _inner.Seek(offset, origin);
         public override void SetLength(long value) => _inner.SetLength(value);
-        public override void Write(byte[] buffer, int offset, int count) => _inner.Write(buffer, offset, count);
+
+        public override void Write(byte[] buffer, int offset, int count) => Guarded(() =>
+        {
+            _inner.Write(buffer, offset, count);
+            return true;
+        });
 
         protected override void Dispose(bool disposing)
         {
             if (disposing)
             {
-                _inner.Dispose();
-                _lease.Dispose();
+                // Auf einer stummen Verbindung wartete auch das Schließen der Datei wieder bis zur Grenze.
+                if (_lease.Broken)
+                {
+                    _lease.Dispose();
+                }
+
+                try
+                {
+                    _inner.Dispose();
+                }
+                catch (SshOperationTimeoutException)
+                {
+                    _lease.Broken = true;
+                    throw;
+                }
+                finally
+                {
+                    _lease.Dispose();
+                }
             }
 
             base.Dispose(disposing);
+        }
+
+        private T Guarded<T>(Func<T> work)
+        {
+            try
+            {
+                return work();
+            }
+            catch (SshOperationTimeoutException)
+            {
+                _lease.Broken = true;
+                throw;
+            }
         }
     }
 }
