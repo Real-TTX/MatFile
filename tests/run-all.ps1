@@ -11,7 +11,7 @@
 #>
 param(
     [string[]]$Suites = @('test-auth', 'test-admin', 'test-storage', 'test-explorer',
-                          'test-operations', 'test-preview', 'test-search', 'test-remote', 'test-apps'),
+                          'test-operations', 'test-preview', 'test-search', 'test-remote', 'test-apps', 'test-safety'),
     [switch]$Dev,
     [switch]$SkipBuild
 )
