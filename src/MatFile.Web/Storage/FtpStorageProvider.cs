@@ -1,3 +1,4 @@
+using System.Text.RegularExpressions;
 using FluentFTP;
 using FluentFTP.Exceptions;
 using MatFile.Web.Data;
@@ -73,9 +74,19 @@ public sealed class FtpStorageProvider : IStorageProvider, IPermissionStorage
             ? FtpDataConnectionType.EPSV
             : FtpDataConnectionType.AutoActive;
 
+        // FluentFTP hielte Namen wie "50%.pdf", "a;b" oder "Bericht..pdf" für einen Angriff. Was wirklich nicht geht, weist Resolve ab;
+        // nur der Zeilenumbruch bleibt auch hier verboten, denn dahinter begänne ein neuer Befehl.
+        client.Config.SanitizeUrlEncoding = false;
+        client.Config.SanitizeTraversal = false;
+        client.Config.SanitizeControlChars = false;
+        client.Config.SanitizeUnicodeSpoofing = false;
+
         try
         {
             await client.Connect(cancellationToken);
+
+            // Bis dahin gilt ASCII, und mancher Server zählt für SIZE dann die Zeilenenden doppelt.
+            await client.Execute("TYPE I", cancellationToken);
         }
         catch (Exception exception) when (exception is FtpException or System.Net.Sockets.SocketException or TimeoutException)
         {
@@ -88,14 +99,25 @@ public sealed class FtpStorageProvider : IStorageProvider, IPermissionStorage
 
     private string Resolve(string? relativePath)
     {
+        var normalized = PathGuard.Normalize(relativePath);
+
+        if (normalized.Any(char.IsControl))
+        {
+            throw StorageException.InvalidName(NameOf(normalized));
+        }
+
         // FluentFTP schneidet Leerzeichen am Ende ab: aus "a.txt " würde "a.txt" - und die falsche Datei gelöscht.
         if (!RemotePath.TryResolve(_basePath, relativePath, out var full) || char.IsWhiteSpace(full[^1]))
         {
-            throw StorageException.InvalidPath(PathGuard.Normalize(relativePath));
+            throw StorageException.InvalidPath(normalized);
         }
 
         return full;
     }
+
+    /// <summary>Der volle Pfad eines Eintrags, der gelöscht werden soll - der Speicherort selbst ist keiner.</summary>
+    private string ResolveEntry(string relativePath)
+        => PathGuard.Normalize(relativePath) is { Length: > 0 } normalized ? Resolve(normalized) : throw StorageException.InvalidPath(string.Empty);
 
     public async Task<bool> IsAvailableAsync(CancellationToken cancellationToken = default)
     {
@@ -156,9 +178,9 @@ public sealed class FtpStorageProvider : IStorageProvider, IPermissionStorage
             return null;
         }
 
-        var (size, modified) = await DetailsAsync(client, remote, isDirectory, cancellationToken);
+        var (size, modified, isLink) = await DetailsAsync(client, remote, isDirectory, cancellationToken);
 
-        return new StorageEntry(NameOf(normalized), normalized, isDirectory, size, modified, NameOf(normalized).StartsWith('.'));
+        return new StorageEntry(NameOf(normalized), normalized, isDirectory, size, modified, NameOf(normalized).StartsWith('.'), isLink);
     }
 
     public async Task<Stream> OpenReadAsync(string relativePath, long start, CancellationToken cancellationToken = default)
@@ -283,55 +305,143 @@ public sealed class FtpStorageProvider : IStorageProvider, IPermissionStorage
             throw StorageException.NotFound(PathGuard.Normalize(sourcePath));
         }
 
-        var exists = isDirectory
-            ? await client.DirectoryExists(target, cancellationToken)
-            : await client.FileExists(target, cancellationToken);
+        var isTaken = await client.FileExists(target, cancellationToken);
 
-        if (exists && !overwrite)
+        if (await client.DirectoryExists(target, cancellationToken) || (isTaken && (isDirectory || !overwrite)))
         {
             throw StorageException.Conflict(PathGuard.Normalize(targetPath));
         }
 
-        var mode = overwrite ? FtpRemoteExists.Overwrite : FtpRemoteExists.NoCheck;
+        // Viele Server ersetzen die Datei dabei selbst, in einem Zug.
+        var answer = await RenameToAsync(client, source, target, cancellationToken);
 
-        var moved = isDirectory
-            ? await client.MoveDirectory(source, target, mode, cancellationToken)
-            : await client.MoveFile(source, target, mode, cancellationToken);
-
-        if (!moved)
+        if (answer.Success)
         {
-            throw new StorageException("remote_error", "The entry could not be moved.");
-        }
-    }
-
-    public Task<bool> DeleteEmptyDirectoryAsync(string relativePath, CancellationToken cancellationToken = default)
-        => throw new NotImplementedException();
-
-    public async Task DeleteAsync(string relativePath, CancellationToken cancellationToken = default)
-    {
-        var normalized = PathGuard.Normalize(relativePath);
-
-        if (normalized.Length == 0)
-        {
-            throw StorageException.InvalidPath(normalized);
-        }
-
-        var remote = Resolve(normalized);
-        using var lease = Connect(cancellationToken);
-        var client = lease.Client;
-
-        if (await client.DirectoryExists(remote, cancellationToken))
-        {
-            await client.DeleteDirectory(remote, FtpListOption.Recursive, cancellationToken);
             return;
         }
 
-        if (!await client.FileExists(remote, cancellationToken))
+        if (!isTaken)
         {
-            throw StorageException.NotFound(normalized);
+            throw new FtpCommandException(answer);
         }
 
-        await client.DeleteFile(remote, cancellationToken);
+        await ReplaceAsync(client, source, target);
+    }
+
+    /// <summary>
+    /// Für Server, die nicht auf einen vergebenen Namen umbenennen: die alte Datei tritt beiseite und kommt zurück, wenn die neue ihren
+    /// Platz nicht einnimmt. Abbrechen lässt sich das nicht mehr - dazwischen stünde am Ziel nichts.
+    /// </summary>
+    private static async Task ReplaceAsync(AsyncFtpClient client, string source, string target)
+    {
+        var aside = $"{ParentOf(target).TrimEnd('/')}/.{Guid.NewGuid():N}.matfile-old";
+        Ensure(await RenameToAsync(client, target, aside, CancellationToken.None));
+
+        try
+        {
+            Ensure(await RenameToAsync(client, source, target, CancellationToken.None));
+        }
+        catch
+        {
+            // Steht das Ziel doch da, ging nur die Antwort verloren.
+            if (!await client.FileExists(target))
+            {
+                Ensure(await RenameToAsync(client, aside, target, CancellationToken.None));
+                throw;
+            }
+        }
+
+        try
+        {
+            await CommandAsync(client, "DELE", aside, CancellationToken.None);
+        }
+        catch (Exception exception) when (StorageFailure.CodeOf(exception) is not null)
+        {
+            // Die neue Datei steht. Bleibt die alte unter ihrem versteckten Namen liegen, ist trotzdem verschoben.
+        }
+    }
+
+    public async Task<bool> DeleteEmptyDirectoryAsync(string relativePath, CancellationToken cancellationToken = default)
+    {
+        var remote = ResolveEntry(relativePath);
+        using var lease = Connect(cancellationToken);
+        var client = lease.Client;
+
+        // Ob etwas darin ist, entscheidet der Server im selben Zug: zwischen Nachsehen und Löschen käme sonst noch eine Datei dazu.
+        var refusal = await CommandAsync(client, "RMD", remote, cancellationToken);
+
+        if (refusal.Success)
+        {
+            return true;
+        }
+
+        var folder = await LookIntoAsync(client, remote, cancellationToken);
+
+        if (folder is { Entries.Count: > 0 })
+        {
+            return false;
+        }
+
+        throw folder is null && (await FindAsync(client, remote, cancellationToken)).Entry is null
+            ? StorageException.NotFound(PathGuard.Normalize(relativePath))
+            : new FtpCommandException(refusal);
+    }
+
+    public async Task DeleteAsync(string relativePath, CancellationToken cancellationToken = default)
+    {
+        var remote = ResolveEntry(relativePath);
+        using var lease = Connect(cancellationToken);
+        var client = lease.Client;
+
+        // DELE trifft den Eintrag selbst: eine Datei oder einen Link, auch den auf einen Ordner. Nur echte Ordner lehnt der Server ab.
+        var refusal = await CommandAsync(client, "DELE", remote, cancellationToken);
+
+        if (refusal.Success)
+        {
+            return;
+        }
+
+        var (entry, parent) = await FindAsync(client, remote, cancellationToken);
+
+        if (entry is null
+            && !await client.DirectoryExists(remote, cancellationToken)
+            && !await client.FileExists(remote, cancellationToken))
+        {
+            throw StorageException.NotFound(PathGuard.Normalize(relativePath));
+        }
+
+        await DeleteFolderAsync(client, remote, entry, parent, refusal, cancellationToken);
+    }
+
+    /// <summary>
+    /// Löscht einen Ordner mit allem darin, nachdem der Server DELE abgelehnt hat. Hinein geht es nur, wenn es wirklich ein Ordner ist, sonst
+    /// bleibt es bei der Ablehnung. Zwei Zeichen verraten einen Link: die Liste nennt ihn so, oder man steht nach dem Betreten woanders -
+    /// mancher Server gibt Links in der Liste als Ordner aus.
+    /// </summary>
+    /// <param name="listed">Der Eintrag, wie ihn der Ordner darüber auflistet.</param>
+    /// <param name="parent">Wo der Ordner darüber wirklich liegt.</param>
+    private static async Task DeleteFolderAsync(
+        AsyncFtpClient client, string path, FtpListItem? listed, string? parent, FtpReply refusal, CancellationToken cancellationToken)
+    {
+        if (listed?.Type != FtpObjectType.Directory
+            || await LookIntoAsync(client, path, cancellationToken) is not { } folder
+            || folder.Place != $"{parent}/{NameOf(path)}")
+        {
+            throw new FtpCommandException(refusal);
+        }
+
+        foreach (var child in folder.Entries)
+        {
+            var childPath = $"{path}/{ListedName(child)}";
+            var answer = await CommandAsync(client, "DELE", childPath, cancellationToken);
+
+            if (!answer.Success)
+            {
+                await DeleteFolderAsync(client, childPath, child, folder.Place, answer, cancellationToken);
+            }
+        }
+
+        Ensure(await CommandAsync(client, "RMD", path, cancellationToken));
     }
 
     // ---------------------------------------------------------------- Rechte
@@ -348,7 +458,7 @@ public sealed class FtpStorageProvider : IStorageProvider, IPermissionStorage
         using var lease = Connect(cancellationToken);
         var client = lease.Client;
 
-        var item = await client.GetObjectInfo(remote, true, cancellationToken);
+        var item = await DescribeAsync(client, remote, cancellationToken);
 
         if (item is null)
         {
@@ -396,40 +506,140 @@ public sealed class FtpStorageProvider : IStorageProvider, IPermissionStorage
 
     // ---------------------------------------------------------------- Hilfen
 
-    private static string NameOf(string normalized) => normalized[(normalized.LastIndexOf('/') + 1)..];
+    private static string NameOf(string path) => path[(path.LastIndexOf('/') + 1)..];
+
+    private static string ParentOf(string remote) => remote.LastIndexOf('/') is > 0 and var cut ? remote[..cut] : "/";
 
     /// <summary>
-    /// Der Name mit den Leerzeichen am Ende: der Parser für LIST schneidet sie ab, und in der Liste stünde der Name eines anderen
+    /// Ein Befehl mit genau diesem Pfad. Die Aufrufe von FluentFTP schneiden Leerzeichen am Ende ab und träfen einen anderen Eintrag.
+    /// </summary>
+    private static Task<FtpReply> CommandAsync(AsyncFtpClient client, string command, string path, CancellationToken cancellationToken)
+    {
+        // Namen kommen auch aus den Listen des Servers, und ein Umbruch begänne einen neuen Befehl.
+        return path.AsSpan().ContainsAny('\r', '\n')
+            ? throw StorageException.InvalidName(NameOf(path))
+            : client.Execute($"{command} {path}", cancellationToken);
+    }
+
+    private static void Ensure(FtpReply reply)
+    {
+        if (!reply.Success)
+        {
+            throw new FtpCommandException(reply);
+        }
+    }
+
+    /// <summary>Benennt um und gibt zurück, was der Server zum neuen Namen sagt. Lehnt er schon den alten ab, liegt es nicht am Ziel.</summary>
+    private static async Task<FtpReply> RenameToAsync(AsyncFtpClient client, string from, string to, CancellationToken cancellationToken)
+    {
+        Ensure(await CommandAsync(client, "RNFR", from, cancellationToken));
+        return await CommandAsync(client, "RNTO", to, cancellationToken);
+    }
+
+    /// <summary>
+    /// Betritt einen Ordner und sagt, wo man dort steht und was darin ist, auch Namen mit Punkt. Null, wenn sich der Pfad nicht betreten lässt.
+    /// Aufgelistet wird von innen: einen Pfad hinter LIST liest mancher Server als Muster, und FluentFTP schneidet Leerzeichen davon ab.
+    /// </summary>
+    private static async Task<(string? Place, List<FtpListItem> Entries)?> LookIntoAsync(
+        AsyncFtpClient client, string path, CancellationToken cancellationToken)
+    {
+        var before = await client.GetWorkingDirectory(cancellationToken);
+
+        if (!(await CommandAsync(client, "CWD", path, cancellationToken)).Success)
+        {
+            return null;
+        }
+
+        try
+        {
+            var place = PlaceOf(await client.Execute("PWD", cancellationToken));
+            var items = await client.GetListing(
+                path, FtpListOption.ForceList | FtpListOption.AllFiles | FtpListOption.NoPath, cancellationToken);
+
+            if (items.Length == 0)
+            {
+                // Nicht jeder Server kennt "-a".
+                items = await client.GetListing(path, FtpListOption.NoPath, cancellationToken);
+            }
+
+            return (place, items.Where(item => item.Name is not ("." or "..")).ToList());
+        }
+        finally
+        {
+            // Stünde die Verbindung noch in einem Ordner, der gleich gelöscht wird, fände FluentFTP später nicht dorthin zurück.
+            if (client.IsConnected)
+            {
+                await CommandAsync(client, "CWD", before, CancellationToken.None);
+            }
+        }
+    }
+
+    /// <summary>Der Ordner aus der Antwort auf PWD, ohne Schrägstrich am Ende. Ein Anführungszeichen im Namen steht dort doppelt.</summary>
+    private static string? PlaceOf(FtpReply reply)
+        => Regex.Match(reply.Message ?? string.Empty, "\"((?:[^\"]|\"\")*)\"") is { Success: true } match
+            ? match.Groups[1].Value.Replace("\"\"", "\"").TrimEnd('/')
+            : null;
+
+    /// <summary>Der Eintrag, wie ihn der Ordner darüber auflistet - ein Link bleibt dabei ein Link -, und wo dieser Ordner wirklich liegt.</summary>
+    private static async Task<(FtpListItem? Entry, string? Parent)> FindAsync(
+        AsyncFtpClient client, string remote, CancellationToken cancellationToken)
+    {
+        var folder = await LookIntoAsync(client, ParentOf(remote), cancellationToken);
+        return (folder?.Entries.FirstOrDefault(item => ListedName(item) == NameOf(remote)), folder?.Place);
+    }
+
+    /// <summary>
+    /// Der Name mit den Leerzeichen am Rand: der Parser für LIST schneidet sie ab, und in der Liste stünde der Name eines anderen
     /// Eintrags. Der für MLSD lässt sie stehen und behält die Zeile nicht.
     /// </summary>
     private static string ListedName(FtpListItem item)
-        => item.Input is { } line && item.Type != FtpObjectType.Link ? item.Name.TrimEnd() + line[line.TrimEnd().Length..] : item.Name;
+    {
+        if (item.Input is not { } line || item.Type == FtpObjectType.Link || !line.TrimEnd().EndsWith(item.Name, StringComparison.Ordinal))
+        {
+            return item.Name;
+        }
+
+        var start = line.TrimEnd().Length - item.Name.Length;
+
+        // Vor dem Namen steht genau ein Leerzeichen, jedes weitere gehört zu ihm. So streng ist nur das Unix-Format (nur dort gibt es
+        // Rechte); Windows füllt seine Spalten auf.
+        var leading = item.RawPermissions is null ? 0 : Math.Max(0, start - line[..start].TrimEnd(' ').Length - 1);
+        return line[(start - leading)..];
+    }
+
+    /// <summary>Was der Server über einen Eintrag sagt: mit MLST er selbst, sonst die Zeile aus der Liste seines Ordners.</summary>
+    private static async Task<FtpListItem?> DescribeAsync(AsyncFtpClient client, string remote, CancellationToken cancellationToken)
+        => client.HasFeature(FtpCapability.MLST)
+            ? await client.GetObjectInfo(remote, false, cancellationToken)
+            : (await client.GetListing(ParentOf(remote), cancellationToken)).FirstOrDefault(item => ListedName(item) == NameOf(remote));
 
     /// <summary>
     /// Größe und Stand aus derselben Quelle wie die Liste: SIZE kennt nicht jeder Server, und MDTM nennt Sekunden, die der Liste fehlen.
     /// SIZE und MDTM bleiben für das, was dort nicht steht (Namen mit Punkt), und für Links, deren Größe dort die ihres Textes ist.
     /// </summary>
-    private static async Task<(long Size, DateTime Modified)> DetailsAsync(
+    private static async Task<(long Size, DateTime Modified, bool IsLink)> DetailsAsync(
         AsyncFtpClient client, string remote, bool isDirectory, CancellationToken cancellationToken)
     {
         FtpListItem? item = null;
 
         try
         {
-            item = await client.GetObjectInfo(remote, false, cancellationToken);
+            item = await DescribeAsync(client, remote, cancellationToken);
         }
         catch (FtpCommandException)
         {
             // Der Ordner darüber lässt sich nicht auflisten.
         }
 
-        if (item is not null && item.Type != FtpObjectType.Link)
+        var isLink = item?.Type == FtpObjectType.Link;
+
+        if (item is not null && !isLink)
         {
-            return (isDirectory ? 0 : Math.Max(0, item.Size), ModifiedOf(item.Modified));
+            return (isDirectory ? 0 : Math.Max(0, item.Size), ModifiedOf(item.Modified), false);
         }
 
         var size = isDirectory ? 0 : await client.GetFileSize(remote, -1, cancellationToken);
-        return (Math.Max(0, size), await SafeModifiedAsync(client, remote, cancellationToken));
+        return (Math.Max(0, size), await SafeModifiedAsync(client, remote, cancellationToken), isLink);
     }
 
     private static async Task<DateTime> SafeModifiedAsync(AsyncFtpClient client, string remote, CancellationToken cancellationToken)
@@ -465,7 +675,7 @@ public sealed class FtpStorageProvider : IStorageProvider, IPermissionStorage
 
     /// <summary>
     /// Hält die geliehene Verbindung, solange der Strom gebraucht wird, und gibt sie
-    /// danach in den Pool zurück. Beim Schreiben wartet er am Ende auf das Urteil des Servers.
+    /// danach in den Pool zurück. Am Ende zählt das Urteil des Servers: beim Schreiben, ob alles angekommen ist, beim Lesen, ob das alles war.
     /// </summary>
     private sealed class ClientStream : Stream
     {
@@ -474,6 +684,9 @@ public sealed class FtpStorageProvider : IStorageProvider, IPermissionStorage
         private readonly TimeSpan? _confirmLimit;
         private readonly CancellationToken _cancellation;
         private bool _closed;
+
+        /// <summary>Das Ende beim Lesen: einmal festgestellt, gilt es auch für jedes weitere Lesen.</summary>
+        private Task? _end;
 
         /// <param name="confirmLimit">Nur beim Schreiben: so lange wird auf die Bestätigung gewartet.</param>
         /// <param name="cancellation">Bricht sie das Schreiben ab, ist der Fehler danach keiner.</param>
@@ -486,9 +699,10 @@ public sealed class FtpStorageProvider : IStorageProvider, IPermissionStorage
             _cancellation = cancellation;
         }
 
-        public override bool CanRead => _inner.CanRead;
+        // Nach dem letzten Byte ist die Datenverbindung zu, lesen lässt sich dieser Strom aber weiter - es kommt nur nichts mehr.
+        public override bool CanRead => _confirmLimit is null && !_closed;
         public override bool CanSeek => false;
-        public override bool CanWrite => _inner.CanWrite;
+        public override bool CanWrite => _confirmLimit is not null && !_closed;
         public override long Length => _inner.Length;
 
         public override long Position
@@ -498,16 +712,25 @@ public sealed class FtpStorageProvider : IStorageProvider, IPermissionStorage
         }
 
         public override void Flush() => _inner.Flush();
-        public override int Read(byte[] buffer, int offset, int count) => _inner.Read(buffer, offset, count);
+        public override int Read(byte[] buffer, int offset, int count) => ReadAsync(buffer, offset, count, CancellationToken.None).GetAwaiter().GetResult();
         public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
         public override void SetLength(long value) => throw new NotSupportedException();
         public override void Write(byte[] buffer, int offset, int count) => _inner.Write(buffer, offset, count);
 
         public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
-            => _inner.ReadAsync(buffer, offset, count, cancellationToken);
+            => ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
 
-        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
-            => _inner.ReadAsync(buffer, cancellationToken);
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            var read = await _inner.ReadAsync(buffer, cancellationToken);
+
+            if (read == 0 && buffer.Length > 0)
+            {
+                await (_end ??= EndAsync(cancellationToken));
+            }
+
+            return read;
+        }
 
         public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
             => _inner.WriteAsync(buffer, offset, count, cancellationToken);
@@ -549,10 +772,50 @@ public sealed class FtpStorageProvider : IStorageProvider, IPermissionStorage
                 {
                     await ConfirmAsync(limit);
                 }
+                else if (_end is null ? !IsComplete : !_end.IsCompletedSuccessfully)
+                {
+                    // Wer vorher aufhört, wartet auf keine Antwort. Weil sie noch kommen kann, taugt die Verbindung dann nicht mehr -
+                    // auch nicht für einen Abschied, auf dessen Antwort FluentFTP warten würde.
+                    _lease.Broken = true;
+                    _lease.Client.Config.DisconnectWithQuit = false;
+                }
             }
             finally
             {
                 _lease.Dispose();
+            }
+        }
+
+        /// <summary>Kam alles, was SIZE angekündigt hat? Ohne diese Angabe (0) weiß das nur die letzte Antwort.</summary>
+        private bool IsComplete => _inner.Length > 0 && _inner.Position >= _inner.Length;
+
+        /// <summary>
+        /// Gibt ein Server mittendrin auf, schließt er die Datenverbindung genauso wie nach dem letzten Byte. Ob die Datei zu Ende ist, sagen nur
+        /// ihre Länge und die letzte Antwort - ohne beide gälte eine halbe Datei als ganze.
+        /// </summary>
+        private async Task EndAsync(CancellationToken cancellationToken)
+        {
+            if (_inner.Position < _inner.Length)
+            {
+                throw new StorageException("connection_failed", $"The transfer ended after {_inner.Position} of {_inner.Length} bytes.");
+            }
+
+            // Erst schließen, dann lesen: mit TLS wartet mancher Server vor seiner Antwort auf das Ende dieser Seite.
+            await _inner.DisposeAsync();
+            FtpReply reply;
+
+            try
+            {
+                reply = await _lease.Client.GetReply(cancellationToken);
+            }
+            catch (Exception exception) when (!cancellationToken.IsCancellationRequested)
+            {
+                throw new StorageException("connection_failed", exception.Message);
+            }
+
+            if (reply.Type != FtpResponseType.PositiveCompletion)
+            {
+                throw new StorageException("connection_failed", $"{reply.Code} {reply.ErrorMessage}");
             }
         }
 
