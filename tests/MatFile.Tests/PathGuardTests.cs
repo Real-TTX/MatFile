@@ -121,11 +121,47 @@ public class PathGuardTests
     }
 
     [Fact]
-    public void IsLinkTargetInside_meldet_fehlende_pfade_als_unverdaechtig()
+    public void RealPath_nimmt_fehlende_pfade_wie_sie_sind()
     {
         var root = CreateDirectory();
 
-        Assert.True(PathGuard.IsLinkTargetInside(root, Path.Combine(root, "gibtsnicht.txt")));
+        Assert.Equal(Path.Combine(root, "gibtsnicht.txt"), PathGuard.RealPath(Path.Combine(root, "gibtsnicht.txt")));
+        Assert.True(PathGuard.TryResolve(root, "neu/gibtsnicht.txt", out _));
+    }
+
+    /// <summary>
+    /// "b/.." ist nicht der Ordner, in dem "b" liegt, wenn "b" selbst ein Link ist: der Kernel folgt erst "b" und geht dann nach oben.
+    /// </summary>
+    [Fact]
+    public void Ein_link_ueber_einen_anderen_link_und_zurueck_fuehrt_nicht_hinaus()
+    {
+        if (!OperatingSystem.IsLinux())
+        {
+            return; // Unter Windows braucht ein Link mit relativem Text besondere Rechte.
+        }
+
+        var outside = CreateDirectory();
+        Directory.CreateDirectory(Path.Combine(outside, "keys"));
+        File.WriteAllText(Path.Combine(outside, "secret.txt"), "geheim");
+
+        var root = CreateDirectory();
+        File.CreateSymbolicLink(Path.Combine(root, "b"), Path.Combine(outside, "keys"));
+        File.CreateSymbolicLink(Path.Combine(root, "evil"), "b/..");
+        File.CreateSymbolicLink(Path.Combine(root, "evil.txt"), "b/../secret.txt");
+
+        Assert.Equal(outside, PathGuard.RealPath(Path.Combine(root, "evil")));
+        Assert.Equal(Path.Combine(outside, "secret.txt"), PathGuard.RealPath(Path.Combine(root, "evil.txt")));
+        Assert.All(new[] { "b", "evil", "evil.txt", "evil/secret.txt" }, path => Assert.False(PathGuard.TryResolve(root, path, out _), path));
+
+        // Derselbe Umweg innerhalb des Speicherorts ist erlaubt, ein Kreis führt nirgendwohin.
+        Directory.CreateDirectory(Path.Combine(root, "tief", "ordner"));
+        File.CreateSymbolicLink(Path.Combine(root, "ordner"), "tief/ordner");
+        File.CreateSymbolicLink(Path.Combine(root, "gut"), "ordner/../datei.txt");
+        File.CreateSymbolicLink(Path.Combine(root, "kreis"), "kreis");
+
+        Assert.Equal(Path.Combine(root, "tief", "datei.txt"), PathGuard.RealPath(Path.Combine(root, "gut")));
+        Assert.True(PathGuard.TryResolve(root, "gut", out _));
+        Assert.False(PathGuard.TryResolve(root, "kreis", out _));
     }
 
     private static string CreateDirectory()

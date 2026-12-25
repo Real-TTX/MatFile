@@ -25,6 +25,11 @@
   </ItemGroup>
 
   <ItemGroup>
+    <!-- Der SMB-Speicherort nimmt in den Tests eine Verbindung ohne Server. -->
+    <InternalsVisibleTo Include="MatFile.Tests" />
+  </ItemGroup>
+
+  <ItemGroup>
     <EmbeddedResource Include="Resources/app-icons.svg" LogicalName="MatFile.Web.app-icons.svg" />
   </ItemGroup>
 
