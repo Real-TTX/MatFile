@@ -46,6 +46,7 @@ public sealed class JobRunner : BackgroundService
     {
         using var scope = _scopes.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<MatFileDbContext>();
+        scope.ServiceProvider.GetRequiredService<FileOperationService>().ClearTemporary();
 
         var open = await db.JobTask
             .Where(j => j.Status == JobStatus.Running || j.Status == JobStatus.Pending)
