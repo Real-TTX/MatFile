@@ -46,9 +46,13 @@ internal sealed class FakeDav : IAsyncDisposable
     public ConcurrentQueue<string> Puts { get; } = new();
 
     private int _lists;
+    private int _looks;
 
     /// <summary>Wie oft der Inhalt eines Ordners gelesen wurde.</summary>
     public int Lists => Volatile.Read(ref _lists);
+
+    /// <summary>Wie oft nach einem einzelnen Eintrag gefragt wurde.</summary>
+    public int Looks => Volatile.Read(ref _looks);
 
     public int Reads { get; private set; }
 
@@ -88,6 +92,10 @@ internal sealed class FakeDav : IAsyncDisposable
         {
             Interlocked.Increment(ref _lists);
             await (Gate?.Task.WaitAsync(http.RequestAborted) ?? Task.CompletedTask);
+        }
+        else if (http.Request.Method == "PROPFIND")
+        {
+            Interlocked.Increment(ref _looks);
         }
 
         switch (http.Request.Method)

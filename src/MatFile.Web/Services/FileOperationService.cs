@@ -12,7 +12,11 @@ namespace MatFile.Web.Services;
 /// </summary>
 public sealed class FileOperationService
 {
-    private const int ProgressChunk = 1;
+    /// <summary>
+    /// So viele Dateien werden beim Verschieben auf einmal mit der Liste ihres Ordners verglichen, bevor sie gelöscht werden. Einzeln nachzufragen
+    /// kostet manchen Server jedes Mal die ganze Liste; bei sehr vielen läge der Vergleich lange zurück, bis die letzte an der Reihe ist.
+    /// </summary>
+    private const int ComparedAtOnce = 200;
 
     /// <summary>So heißen Archive im Zwischenspeicher, solange aus ihnen entpackt wird.</summary>
     private const string ExtractPrefix = "extract-";
@@ -402,6 +406,28 @@ public sealed class FileOperationService
         var source = await RequireAsync(job.UserId, payload.SourceRootId, p => MayTake(p, move, payload.SourceRootId != payload.TargetRootId));
         var target = await RequireAsync(job.UserId, payload.TargetRootId, p => p.CanWrite);
 
+        var (items, isGone) = await TransferAsync((source.Root, source.Provider), (target.Root, target.Provider), payload, move, report, ct);
+
+        foreach (var (from, to) in items)
+        {
+            await LogAsync(job.UserId, move ? "Move" : "Copy", target.Root.Id, to, from);
+        }
+
+        if (!isGone)
+        {
+            throw new StorageException("source_kept", "Something at the source changed, was added or could not be deleted; it was kept.");
+        }
+    }
+
+    /// <summary>Kopiert oder verschiebt zwischen zwei Speicherorten. Liefert, was wohin kam, und ob an der Quelle nichts davon stehen blieb.</summary>
+    public async Task<(List<(string From, string To)> Items, bool IsGone)> TransferAsync(
+        (StorageRoot Root, IStorageProvider Provider) source,
+        (StorageRoot Root, IStorageProvider Provider) target,
+        JobPayload payload,
+        bool move,
+        Func<int, int, Task> report,
+        CancellationToken ct)
+    {
         // Erst zählen, damit der Fortschritt stimmt.
         var items = new List<(StorageEntry Entry, string TargetPath, bool InOneStep)>();
         var sameRoot = source.Root.Id == target.Root.Id;
@@ -434,6 +460,7 @@ public sealed class FileOperationService
         }
 
         var plan = new TransferPlan();
+        var folders = new Dictionary<string, ILookup<string, StorageEntry>>();
 
         foreach (var (entry, destination, inOneStep) in items)
         {
@@ -443,79 +470,106 @@ public sealed class FileOperationService
                 continue;
             }
 
-            await BuildCopyPlanAsync(source.Provider, target.Provider, entry, destination, payload.Overwrite, move, plan, ct);
+            await BuildCopyPlanAsync(source.Provider, target.Provider, move ? await ItselfAsync(entry) : entry, destination, payload.Overwrite, move, plan, ct);
         }
 
-        var total = Math.Max(1, plan.Steps.Count);
+        var total = Math.Max(1, plan.Steps.Count + plan.Taken.Count);
         var done = 0;
 
         foreach (var step in plan.Steps)
         {
             ct.ThrowIfCancellationRequested();
             await step(ct);
-
-            done++;
-            if (done % ProgressChunk == 0 || done == plan.Steps.Count)
-            {
-                await report(done, total);
-            }
+            await report(++done, total);
         }
 
         // Was kopiert wurde - über Speicherorte hinweg oder über Freigabegrenzen -
         // verschwindet an der Quelle erst, wenn das Kopieren durch ist.
-        var isGone = await RemoveTakenAsync(source.Provider, plan.Taken, ct);
+        var isGone = await RemoveTakenAsync(source.Provider, plan.Taken, () => report(++done, total), ct);
 
-        foreach (var (entry, destination, _) in items)
-        {
-            await LogAsync(job.UserId, move ? "Move" : "Copy", target.Root.Id, destination, entry.Path);
-        }
+        return (items.Select(item => (item.Entry.Path, item.TargetPath)).ToList(), isGone);
 
-        if (!isGone)
+        // Zu einem Pfad beschreibt mancher Server das Ziel eines Links. Dass es einer ist, sagt nur die Liste - und dann bleibt, was dahinter liegt.
+        async Task<StorageEntry> ItselfAsync(StorageEntry entry)
         {
-            throw new StorageException("source_kept", "Something at the source changed or was added; it was kept.");
+            var parent = ParentOf(entry);
+
+            if (!folders.TryGetValue(parent, out var folder))
+            {
+                folders[parent] = folder = await ReadFolderAsync(source.Provider, parent, ct);
+            }
+
+            return folder[entry.Name].FirstOrDefault() is { } listed ? listed with { IsDirectory = entry.IsDirectory } : entry;
         }
     }
 
     /// <summary>
-    /// Löscht an der Quelle genau das, was kopiert wurde, von innen nach außen. False, wenn dort etwas bleibt, weil es sich inzwischen
-    /// geändert hat oder dazugekommen ist: davon gibt es sonst keine Kopie.
+    /// Löscht an der Quelle genau das, was kopiert wurde: erst Dateien und Links, dann die Ordner von innen nach außen. False, wenn dort etwas
+    /// bleibt, weil es sich inzwischen geändert hat, dazugekommen ist oder sich nicht löschen lässt.
     /// </summary>
-    private static async Task<bool> RemoveTakenAsync(IStorageProvider source, List<StorageEntry> taken, CancellationToken ct)
+    private static async Task<bool> RemoveTakenAsync(IStorageProvider source, List<StorageEntry> taken, Func<Task> advance, CancellationToken ct)
     {
         var isGone = true;
 
-        foreach (var entry in Enumerable.Reverse(taken))
+        foreach (var entries in taken.Where(entry => !IsFolder(entry)).GroupBy(ParentOf).SelectMany(folder => folder.Chunk(ComparedAtOnce)))
+        {
+            ILookup<string, StorageEntry>? folder = null;
+
+            foreach (var entry in entries)
+            {
+                await RemoveAsync(async () =>
+                {
+                    folder ??= await ReadFolderAsync(source, ParentOf(entry), ct);
+
+                    // Mancher FTP-Server verschweigt in der Liste Namen mit einem Punkt davor.
+                    var now = folder[entry.Name].FirstOrDefault() ?? await source.GetAsync(entry.Path, ct) ?? throw StorageException.NotFound(entry.Path);
+
+                    if (!IsUnchanged(entry, now))
+                    {
+                        return false;
+                    }
+
+                    await source.DeleteAsync(entry.Path, ct);
+                    return true;
+                });
+            }
+        }
+
+        foreach (var folder in taken.Where(IsFolder).Reverse())
+        {
+            await RemoveAsync(() => source.DeleteEmptyDirectoryAsync(folder.Path, ct));
+        }
+
+        return isGone;
+
+        async Task RemoveAsync(Func<Task<bool>> remove)
         {
             ct.ThrowIfCancellationRequested();
 
             try
             {
-                if (entry is { IsDirectory: true, IsSymlink: false })
-                {
-                    isGone &= await source.DeleteEmptyDirectoryAsync(entry.Path, ct);
-                    continue;
-                }
-
-                var now = await source.GetAsync(entry.Path, ct) ?? throw StorageException.NotFound(entry.Path);
-
-                // Von einem Link auf einen Ordner zählt nur, dass er noch einer ist.
-                if (entry.IsDirectory ? now.IsSymlink : !now.IsDirectory && now.Size == entry.Size && now.ModifiedDate == entry.ModifiedDate)
-                {
-                    await source.DeleteAsync(entry.Path, ct);
-                }
-                else
-                {
-                    isGone = false;
-                }
+                isGone &= await remove();
             }
-            catch (StorageException exception) when (exception.Code == "not_found")
+            catch (Exception exception) when (StorageFailure.CodeOf(exception) == "not_found")
             {
                 // Das hat schon jemand anders gelöscht.
             }
-        }
+            catch (Exception exception) when (StorageFailure.CodeOf(exception) is "locked" or "access_denied" or "read_only")
+            {
+                // Dieser eine Eintrag bleibt, etwa weil ihn jemand offen hat; für die übrigen heißt das nichts.
+                isGone = false;
+            }
 
-        return isGone;
+            await advance();
+        }
     }
+
+    /// <summary>Ein Link auf einen Ordner zählt nicht: er verschwindet selbst, wie eine Datei.</summary>
+    private static bool IsFolder(StorageEntry entry) => entry is { IsDirectory: true, IsSymlink: false };
+
+    /// <summary>Von einem Link auf einen Ordner zählt nur, dass er noch einer ist.</summary>
+    private static bool IsUnchanged(StorageEntry before, StorageEntry now)
+        => before.IsDirectory ? now.IsSymlink : !now.IsDirectory && now.Size == before.Size && now.ModifiedDate == before.ModifiedDate;
 
     private async Task<string> RunCompressAsync(long userId, JobPayload payload, Func<int, int, Task> report, CancellationToken ct)
     {
@@ -547,10 +601,9 @@ public sealed class FileOperationService
             {
                 token.ThrowIfCancellationRequested();
 
-                var now = await LookAgainAsync(access.Provider, entry, token);
                 await using var input = await access.Provider.OpenReadAsync(entry.Path, token);
                 await using var entryStream = archive.CreateEntry(entryName, CompressionLevel.Optimal).Open();
-                await FileWriter.CopyAllAsync(input, entryStream, SizeOf(now), token);
+                await CopyContentAsync(access.Provider, entry, input, entryStream, token);
 
                 await report(++done, total);
             }
@@ -698,7 +751,6 @@ public sealed class FileOperationService
         CancellationToken ct)
     {
         RequireOwnPath(entry);
-        var place = plan.Taken.Count;
 
         if (take)
         {
@@ -709,16 +761,8 @@ public sealed class FileOperationService
         {
             plan.Steps.Add(async token =>
             {
-                var now = await LookAgainAsync(source, entry, token);
-
-                if (take)
-                {
-                    // Vor dem Löschen zählt, ob sich seit dem Kopieren etwas geändert hat, nicht seit der Liste.
-                    plan.Taken[place] = now;
-                }
-
                 await using var input = await source.OpenReadAsync(entry.Path, token);
-                await _writer.CopyAsync(target, destination, overwrite, input, SizeOf(now), token);
+                await _writer.WriteAsync(target, destination, overwrite, (output, abandon) => CopyContentAsync(source, entry, input, output, abandon), token);
             });
 
             return;
@@ -749,9 +793,18 @@ public sealed class FileOperationService
         }
     }
 
-    /// <summary>Der Stand von jetzt: seit der Liste kann eine Datei gewachsen, geschrumpft oder verschwunden sein.</summary>
-    private static async Task<StorageEntry> LookAgainAsync(IStorageProvider provider, StorageEntry entry, CancellationToken ct)
-        => await provider.GetAsync(entry.Path, ct) ?? throw StorageException.NotFound(entry.Path);
+    /// <summary>
+    /// Kopiert den Inhalt einer Datei aus einer Liste. Nach ihrer Größe noch einmal zu fragen lohnt erst, wenn weniger kam: manchen FTP-Server kostet jede
+    /// Frage eine Liste des ganzen Ordners.
+    /// </summary>
+    private static Task CopyContentAsync(IStorageProvider source, StorageEntry entry, Stream input, Stream output, CancellationToken ct)
+        => FileWriter.CopyAllAsync(input, output, SizeOf(entry), ct, async () => (await source.GetAsync(entry.Path, ct))?.Size);
+
+    /// <summary>Was in einem Ordner steht, nach Namen.</summary>
+    private static async Task<ILookup<string, StorageEntry>> ReadFolderAsync(IStorageProvider provider, string path, CancellationToken ct)
+        => (await provider.ListAsync(path, ct)).Entries.ToLookup(entry => entry.Name);
+
+    private static string ParentOf(StorageEntry entry) => PathGuard.GetParent(entry.Path) ?? string.Empty;
 
     /// <summary>Wie viel aus einer Datei mindestens kommen muss; 0: unbekannt. Zu einem Link nennt ein FTP-Server die Länge seines Textes.</summary>
     private static long SizeOf(StorageEntry entry) => entry.IsSymlink ? 0 : entry.Size;

@@ -4,6 +4,7 @@ using System.Net;
 using System.Net.Http.Json;
 using System.Text;
 using System.Text.Json;
+using MatFile.Tests.Fixtures;
 using MatFile.Web.Data;
 using MatFile.Web.Services;
 using MatFile.Web.Storage;
@@ -92,6 +93,80 @@ public sealed class FileJobsTests(MatFileFactory site) : IClassFixture<MatFileFa
         Assert.Equal(["Echt/a.jpg"], FilesHere());
     }
 
+    [Fact]
+    public async Task Where_only_the_list_names_a_link_the_folder_behind_it_stays_full()
+    {
+        var source = new MemoryStorage(StorageType.Sftp)
+        {
+            Folders = { "Projekte", "Projekte/2026" },
+            Files = { ["Projekte/2026/a.pdf"] = "a", ["Projekte/2026/b.pdf"] = "b" },
+            Links = { ["Aktuell"] = "Projekte/2026", ["Notiz.txt"] = "Projekte/2026/a.pdf" }
+        };
+        var target = new MemoryStorage(StorageType.Sftp);
+
+        Assert.True(await TransferAsync(source, target, move: true, "Aktuell", "Notiz.txt"));
+        Assert.Equal(["Aktuell/a.pdf", "Aktuell/b.pdf", "Notiz.txt"], target.Files.Keys.Order());
+        Assert.Empty(source.Links);
+        Assert.Equal(["Projekte/2026/a.pdf", "Projekte/2026/b.pdf"], source.Files.Keys.Order());
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.Locked)]
+    [InlineData(HttpStatusCode.Forbidden)]
+    public async Task One_file_that_cannot_be_deleted_does_not_keep_the_others(HttpStatusCode refusal)
+    {
+        foreach (var name in new[] { "a.pdf", "b.pdf", "c.pdf" })
+        {
+            _dav.Files[name] = "x"u8.ToArray();
+        }
+
+        _dav.Refuse = (method, path) => method == "DELETE" && path == "b.pdf" ? refusal : null;
+        Assert.Equal("source_kept", await RunAsync(o => o.EnqueueTransferAsync(site.AdminId(), _remote, ["a.pdf", "b.pdf", "c.pdf"], _local, "", true, false)));
+        Assert.Equal(["b.pdf"], _dav.Files.Keys);
+        Assert.Equal(["a.pdf", "b.pdf", "c.pdf"], FilesHere());
+        Assert.Equal(3, site.Db(db => db.ActivityLog.Count(entry => entry.StorageRootId == _local && entry.ActionType == "Move")));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_full_folder_does_not_ask_for_every_file(bool move)
+    {
+        const int files = 450;
+        var source = new MemoryStorage(StorageType.Ftp) { Folders = { "Fotos" } };
+        var target = new MemoryStorage(StorageType.Sftp);
+        foreach (var number in Enumerable.Range(1, files))
+        {
+            source.Files[$"Fotos/{number}.jpg"] = "x";
+        }
+
+        // Auch das Löschen zählt zum Fortschritt.
+        var progress = (Done: 0, Total: 0);
+        var atFirstDelete = 1.0;
+        source.Fail = (method, _) =>
+        {
+            atFirstDelete = method == nameof(IStorageProvider.DeleteAsync) && source.Count(method) == 1 ? (double)progress.Done / progress.Total : atFirstDelete;
+            return null;
+        };
+
+        Assert.True(await TransferAsync(source, target, move, (done, total) => progress = (done, total), "Fotos"));
+        Assert.Equal(files, target.Files.Count);
+        Assert.Equal(move ? 0 : files, source.Files.Count);
+        Assert.InRange(source.Count(nameof(IStorageProvider.GetAsync)) + source.Count(nameof(IStorageProvider.ListAsync)), 1, 10);
+        Assert.Equal(progress.Total, progress.Done);
+        Assert.Equal(move, atFirstDelete < 0.6);
+
+        // Ein Archiv daraus auch nicht.
+        _dav.Folders["Fotos"] = 0;
+        foreach (var number in Enumerable.Range(1, 30))
+        {
+            _dav.Files[$"Fotos/{number}.jpg"] = [1];
+        }
+
+        Assert.Null(await RunAsync(o => o.EnqueueCompressAsync(site.AdminId(), _remote, ["Fotos"], "", "Archiv")));
+        Assert.InRange(_dav.Looks + _dav.Lists, 1, 10);
+    }
+
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
@@ -126,6 +201,46 @@ public sealed class FileJobsTests(MatFileFactory site) : IClassFixture<MatFileFa
         Assert.Equal(["film.mp4"], _dav.Files.Keys);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_file_that_shrinks_meanwhile_is_copied_as_it_is(bool move)
+    {
+        _dav.Files["log.txt"] = "0123456789"u8.ToArray();
+        _dav.Refuse = (method, _) =>
+        {
+            _dav.Files["log.txt"] = method == "GET" ? "0123"u8.ToArray() : _dav.Files["log.txt"];
+            return null;
+        };
+
+        // Beim Verschieben ist sie damit nicht mehr die, um die es ging.
+        Assert.Equal(move ? "source_kept" : null, await TransferAsync(_remote, "log.txt", _local, move));
+        Assert.Equal("0123", File.ReadAllText(At("log.txt")));
+        Assert.Equal(["log.txt"], _dav.Files.Keys);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task What_somebody_else_puts_there_meanwhile_stays(bool breaks)
+    {
+        // WebDAV bekommt alles erst am Schluss; bis dahin sieht dort niemand, dass etwas unterwegs ist.
+        var content = new Breaking(100_000, () =>
+        {
+            _dav.Files["urlaub.mp4"] = "ein anderer Urlaub"u8.ToArray();
+
+            if (breaks)
+            {
+                throw new InvalidDataException("kaputt");
+            }
+        });
+
+        var failure = await Assert.ThrowsAnyAsync<Exception>(() => CopyAsync(_remote, "urlaub.mp4", overwrite: false, content));
+        Assert.Equal(breaks ? null : "conflict", (failure as StorageException)?.Code);
+        Assert.Empty(_dav.Puts);
+        Assert.Equal("ein anderer Urlaub", Encoding.UTF8.GetString(_dav.Files["urlaub.mp4"]));
+    }
+
     [Fact]
     public async Task Half_a_content_is_never_sent()
     {
@@ -151,7 +266,7 @@ public sealed class FileJobsTests(MatFileFactory site) : IClassFixture<MatFileFa
 
         // Auch nach einem Abbruch.
         using var cancelled = new CancellationTokenSource();
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => CopyAsync(_local, "neu.txt", overwrite: false, new Breaking(100_000, cancelled), cancelled.Token));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => CopyAsync(_local, "neu.txt", overwrite: false, new Breaking(100_000, cancelled.Cancel), cancelled.Token));
         Assert.Equal(["da.txt"], FilesHere());
 
         Assert.Equal("conflict", (await Assert.ThrowsAsync<StorageException>(() => CopyAsync(_local, "da.txt", overwrite: false, new Breaking(0)))).Code);
@@ -395,6 +510,19 @@ public sealed class FileJobsTests(MatFileFactory site) : IClassFixture<MatFileFa
     private Task<string?> TransferAsync(long from, string path, long target, bool move, string to = "", bool overwrite = false)
         => RunAsync(operations => operations.EnqueueTransferAsync(site.AdminId(), from, [path], target, to, move, overwrite));
 
+    private Task<bool> TransferAsync(MemoryStorage source, MemoryStorage target, bool move, params string[] paths)
+        => TransferAsync(source, target, move, (_, _) => { }, paths);
+
+    /// <summary>Kopiert oder verschiebt alles an die oberste Stelle eines anderen Speicherorts. False, wenn an der Quelle etwas blieb.</summary>
+    private Task<bool> TransferAsync(MemoryStorage source, MemoryStorage target, bool move, Action<int, int> report, params string[] paths)
+        => site.UseAsync<FileOperationService, bool>(async operations => (await operations.TransferAsync(
+            (new StorageRoot { Id = 1, StorageType = source.StorageType }, source),
+            (new StorageRoot { Id = 2, StorageType = target.StorageType }, target),
+            new JobPayload(1, paths, 2),
+            move,
+            (done, total) => { report(done, total); return Task.CompletedTask; },
+            CancellationToken.None)).IsGone);
+
     /// <summary>Führt einen Auftrag gleich aus. Liefert den Fehler, den die Seite zeigt, oder null.</summary>
     private Task<string?> RunAsync(Func<FileOperationService, Task<JobTask>> enqueue) => site.UseAsync<FileOperationService, string?>(async operations =>
     {
@@ -441,8 +569,8 @@ public sealed class FileJobsTests(MatFileFactory site) : IClassFixture<MatFileFa
         return stream.ToArray();
     }
 
-    /// <summary>Liefert so viele Bytes und reißt dann ab - oder wird dann abgebrochen.</summary>
-    private sealed class Breaking(int bytes, CancellationTokenSource? cancel = null) : MemoryStream(new byte[bytes])
+    /// <summary>Liefert so viele Bytes und reißt dann ab - oder tut dann das hier und ist zu Ende.</summary>
+    private sealed class Breaking(int bytes, Action? atEnd = null) : MemoryStream(new byte[bytes])
     {
         public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
         {
@@ -451,9 +579,9 @@ public sealed class FileJobsTests(MatFileFactory site) : IClassFixture<MatFileFa
                 return await base.ReadAsync(buffer, cancellationToken);
             }
 
-            cancel?.Cancel();
+            (atEnd ?? throw new InvalidDataException("kaputt"))();
             cancellationToken.ThrowIfCancellationRequested();
-            throw new InvalidDataException("kaputt");
+            return 0;
         }
 
         // CopyToAsync von MemoryStream schriebe alles in einem Stück, ohne je zu lesen.
