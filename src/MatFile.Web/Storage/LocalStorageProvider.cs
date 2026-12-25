@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using MatFile.Web.Data;
 
 namespace MatFile.Web.Storage;
@@ -40,11 +41,6 @@ public sealed class LocalStorageProvider : IStorageProvider, IPermissionStorage,
 
     public Task<StorageListing> ListAsync(string? relativePath, CancellationToken cancellationToken = default)
     {
-        if (!Directory.Exists(_basePath))
-        {
-            throw StorageException.RootUnavailable(_basePath);
-        }
-
         var normalized = PathGuard.Normalize(relativePath);
         var fullPath = Resolve(normalized);
 
@@ -55,6 +51,7 @@ public sealed class LocalStorageProvider : IStorageProvider, IPermissionStorage,
 
         var entries = new List<StorageEntry>();
         var directory = new DirectoryInfo(fullPath);
+        var realBase = PathGuard.RealPath(_basePath) ?? _basePath;
         var realFolder = PathGuard.RealPath(fullPath) ?? fullPath;
 
         foreach (var info in directory.EnumerateFileSystemInfos())
@@ -68,15 +65,12 @@ public sealed class LocalStorageProvider : IStorageProvider, IPermissionStorage,
             }
 
             // Nur ein Link führt woandershin; dem zu folgen kostet je Eintrag mehr als alles andere hier.
-            var isLink = info.Attributes.HasFlag(FileAttributes.ReparsePoint);
+            var realPath = info.Attributes.HasFlag(FileAttributes.ReparsePoint)
+                ? PathGuard.RealPath(info.FullName)
+                : Path.Combine(realFolder, info.Name);
 
-            // Symlinks, die aus dem Root herausführen, werden nicht angezeigt.
-            if (isLink && !PathGuard.IsLinkTargetInside(_basePath, info.FullName))
-            {
-                continue;
-            }
-
-            if (IsProtected(info.FullName, isLink ? PathGuard.RealPath(info.FullName) : Path.Combine(realFolder, info.Name)))
+            // Was aus dem Speicherort hinausführt oder zu MatFiles eigenen Daten, wird nicht angezeigt.
+            if (realPath is null || !PathGuard.IsInside(realBase, realPath) || IsProtected(info.FullName, realPath))
             {
                 continue;
             }
@@ -120,6 +114,8 @@ public sealed class LocalStorageProvider : IStorageProvider, IPermissionStorage,
             throw StorageException.NotFound(normalized);
         }
 
+        RequireRegular(fullPath);
+
         Stream stream = new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.Read,
             bufferSize: 64 * 1024, useAsync: true);
 
@@ -132,22 +128,34 @@ public sealed class LocalStorageProvider : IStorageProvider, IPermissionStorage,
     {
         var fullPath = Resolve(relativePath);
 
-        if (!overwrite && File.Exists(fullPath))
+        if (overwrite)
         {
-            throw StorageException.Conflict(PathGuard.Normalize(relativePath));
+            RequireRegular(fullPath);
         }
 
         return Task.FromResult(Schreibend(() =>
         {
-            var directory = Path.GetDirectoryName(fullPath);
-            if (!string.IsNullOrEmpty(directory))
-            {
-                Directory.CreateDirectory(directory);
-            }
+            CreateParent(fullPath);
 
-            return (Stream)new FileStream(fullPath, FileMode.Create, FileAccess.Write, FileShare.None,
-                bufferSize: 64 * 1024, useAsync: true);
+            try
+            {
+                // Ohne Überschreiben entscheidet das Dateisystem, ob der Name frei ist: zwischen Nachsehen und Schreiben kann ihn jemand nehmen.
+                return (Stream)new FileStream(fullPath, overwrite ? FileMode.Create : FileMode.CreateNew, FileAccess.Write, FileShare.None,
+                    bufferSize: 64 * 1024, useAsync: true);
+            }
+            catch (Exception) when (!overwrite && Path.Exists(fullPath))
+            {
+                throw StorageException.Conflict(PathGuard.Normalize(relativePath));
+            }
         }));
+    }
+
+    private static void CreateParent(string fullPath)
+    {
+        if (Path.GetDirectoryName(fullPath) is { Length: > 0 } directory)
+        {
+            Directory.CreateDirectory(directory);
+        }
     }
 
     public Task<StorageEntry> CreateDirectoryAsync(string relativePath, CancellationToken cancellationToken = default)
@@ -172,11 +180,11 @@ public sealed class LocalStorageProvider : IStorageProvider, IPermissionStorage,
         }
 
         var normalized = PathGuard.Normalize(relativePath);
-        var source = Resolve(normalized);
+        var source = ResolveRemovable(normalized);
         var targetPath = PathGuard.Combine(PathGuard.GetParent(normalized), newName);
         var target = Resolve(targetPath);
 
-        if (Directory.Exists(target) || File.Exists(target))
+        if (Path.Exists(target) && !IsSameEntry(source, target))
         {
             throw StorageException.Conflict(targetPath);
         }
@@ -198,41 +206,101 @@ public sealed class LocalStorageProvider : IStorageProvider, IPermissionStorage,
 
     public Task MoveAsync(string sourcePath, string targetPath, bool overwrite, CancellationToken cancellationToken = default)
     {
-        var source = Resolve(sourcePath);
+        var source = ResolveRemovable(sourcePath);
         var target = Resolve(targetPath);
+        var isDirectory = Directory.Exists(source);
 
-        Schreibend(() =>
-        {
-            var directory = Path.GetDirectoryName(target);
-            if (!string.IsNullOrEmpty(directory))
-            {
-                Directory.CreateDirectory(directory);
-            }
-        });
-
-        if (Directory.Exists(source))
-        {
-            if (Directory.Exists(target))
-            {
-                throw StorageException.Conflict(PathGuard.Normalize(targetPath));
-            }
-
-            Schreibend(() => Directory.Move(source, target));
-            return Task.CompletedTask;
-        }
-
-        if (!File.Exists(source))
+        if (!isDirectory && !File.Exists(source))
         {
             throw StorageException.NotFound(PathGuard.Normalize(sourcePath));
         }
 
-        if (File.Exists(target) && !overwrite)
+        if (Directory.Exists(target) || (File.Exists(target) && (isDirectory || !overwrite)))
         {
             throw StorageException.Conflict(PathGuard.Normalize(targetPath));
         }
 
-        Schreibend(() => File.Move(source, target, overwrite));
+        // Ein Link als Ziel bleibt stehen: ersetzt wird die Datei, auf die er zeigt.
+        var realTarget = File.Exists(target) ? PathGuard.RealPath(target)! : target;
+
+        Schreibend(() =>
+        {
+            if (isDirectory)
+            {
+                CreateParent(target);
+                Directory.Move(source, target);
+            }
+            else if (!File.Exists(target))
+            {
+                CreateParent(target);
+                File.Move(source, target);
+            }
+            else if (PathGuard.RealPath(source) != realTarget)
+            {
+                Replace(source, realTarget);
+            }
+        });
+
         return Task.CompletedTask;
+    }
+
+    /// <summary>
+    /// Ersetzt eine Datei in einem Zug. Auf einen anderen Datenträger kopiert .NET sie; das geht hier erst neben die alte und von dort an ihren
+    /// Platz - bräche das Kopieren ab, wäre sonst von beiden nur die Hälfte da.
+    /// </summary>
+    private static void Replace(string source, string target)
+    {
+        var folder = Path.GetDirectoryName(target)!;
+        var beside = Path.GetDirectoryName(source) == folder ? source : Path.Combine(folder, $".{Guid.NewGuid():N}.matfile-part");
+
+        try
+        {
+            if (beside != source)
+            {
+                File.Move(source, beside);
+            }
+
+            KeepRights(beside, target);
+            File.Move(beside, target, overwrite: true);
+        }
+        catch when (beside != source && File.Exists(beside))
+        {
+            if (File.Exists(source))
+            {
+                File.Delete(beside);
+            }
+            else
+            {
+                File.Move(beside, source);
+            }
+
+            throw;
+        }
+    }
+
+    /// <summary>Die neue Datei bekommt Besitzer und Rechte der alten: wer sie im Netzwerk benutzt, soll das danach noch können.</summary>
+    private static void KeepRights(string fullPath, string replaced)
+    {
+        // Bei einem Link träfe es die Datei dahinter.
+        if (OperatingSystem.IsWindows() || new FileInfo(fullPath).LinkTarget is not null)
+        {
+            return;
+        }
+
+        if (Unix.Stat(replaced) is { } old)
+        {
+            // Verschenken darf eine Datei nur root; sonst bleibt sie bei dem, der sie geschrieben hat.
+            Unix.chown(fullPath, old.Owner, old.Group);
+        }
+
+        try
+        {
+            File.SetUnixFileMode(fullPath, File.GetUnixFileMode(replaced));
+        }
+        catch (Exception exception) when (exception is UnauthorizedAccessException or IOException)
+        {
+            // Die Datei gehört jemand anderem, oder das Dateisystem kennt keine Rechte: dann bleiben ihre eigenen.
+        }
     }
 
     public Task<bool> DeleteEmptyDirectoryAsync(string relativePath, CancellationToken cancellationToken = default)
@@ -263,14 +331,7 @@ public sealed class LocalStorageProvider : IStorageProvider, IPermissionStorage,
     public Task DeleteAsync(string relativePath, CancellationToken cancellationToken = default)
     {
         var normalized = PathGuard.Normalize(relativePath);
-
-        if (normalized.Length == 0)
-        {
-            // Der Root selbst wird nie gelöscht.
-            throw StorageException.InvalidPath(normalized);
-        }
-
-        var fullPath = Resolve(normalized);
+        var fullPath = ResolveRemovable(normalized);
 
         if (Directory.Exists(fullPath))
         {
@@ -389,6 +450,12 @@ public sealed class LocalStorageProvider : IStorageProvider, IPermissionStorage,
 
     private string Resolve(string? relativePath)
     {
+        // Ist etwa die NAS nicht eingehängt, legte das Schreiben den Ordner sonst im Container an, und alles sähe nach Erfolg aus.
+        if (!Directory.Exists(_basePath))
+        {
+            throw StorageException.RootUnavailable(_basePath);
+        }
+
         if (!PathGuard.TryResolve(_basePath, relativePath, out var fullPath))
         {
             throw StorageException.InvalidPath(PathGuard.Normalize(relativePath));
@@ -401,6 +468,47 @@ public sealed class LocalStorageProvider : IStorageProvider, IPermissionStorage,
         }
 
         return fullPath;
+    }
+
+    /// <summary>
+    /// Wie <see cref="Resolve"/>, für etwas, das von seinem Platz verschwinden soll. Der Speicherort selbst tut das nie, und auch kein Ordner,
+    /// in dem MatFiles eigene Daten liegen: er sieht leer aus, weil die Liste sie verschweigt.
+    /// </summary>
+    private string ResolveRemovable(string? relativePath)
+    {
+        var fullPath = Resolve(relativePath);
+
+        if (PathGuard.Normalize(relativePath).Length == 0 || Path.GetDirectoryName(fullPath) is not { } folder)
+        {
+            throw StorageException.InvalidPath(PathGuard.Normalize(relativePath));
+        }
+
+        // Ohne dem Eintrag selbst zu folgen: ist er ein Link, verschwindet nur der Link.
+        var entry = Path.Combine(PathGuard.RealPath(folder) ?? folder, Path.GetFileName(fullPath));
+
+        if (Array.Exists(_protectedPaths, directory => PathGuard.IsInside(fullPath, directory) || PathGuard.IsInside(entry, directory)))
+        {
+            throw StorageException.AccessDenied();
+        }
+
+        return fullPath;
+    }
+
+    /// <summary>Nur anders geschrieben ("foto.jpg", "Foto.jpg"), und im Ordner steht keiner, der schon genau so heißt: das ist der Eintrag selbst.</summary>
+    private static bool IsSameEntry(string source, string target)
+        => source != target
+           && string.Equals(source, target, StringComparison.OrdinalIgnoreCase)
+           && !Directory.EnumerateFileSystemEntries(Path.GetDirectoryName(target)!).Contains(target);
+
+    /// <summary>
+    /// Eine Pipe zu öffnen, wartet auf jemanden, der hineinschreibt - ohne Ende, und mit ihr jeder Auftrag danach. Ein Gerät wie /dev/zero hört nie auf.
+    /// </summary>
+    private static void RequireRegular(string fullPath)
+    {
+        if (Unix.Stat(fullPath) is { IsRegular: false } && File.Exists(fullPath))
+        {
+            throw StorageException.AccessDenied();
+        }
     }
 
     /// <param name="realPath">Der Ort ohne Links; null, wenn er sich nicht klären ließ - dann lieber nicht ausliefern.</param>
@@ -425,5 +533,48 @@ public sealed class LocalStorageProvider : IStorageProvider, IPermissionStorage,
             shown.LastWriteTimeUtc,
             info.Name.StartsWith('.'),
             isLink);
+    }
+
+    /// <summary>Was .NET über eine Datei nicht verrät: ihre Art und wem sie gehört.</summary>
+    private static class Unix
+    {
+        public readonly record struct Status(bool IsRegular, uint Owner, uint Group);
+
+        /// <summary>Die Datei hinter einem Link. Null, wenn der Kernel nichts sagt oder es den Aufruf hier nicht gibt - dann gilt sie als gewöhnliche Datei.</summary>
+        public static Status? Stat(string path)
+        {
+            const int here = -100, typeAndOwner = 0x1 | 0x8 | 0x10, regular = 0x8000;
+
+            if (!OperatingSystem.IsLinux())
+            {
+                return null;
+            }
+
+            var answer = new byte[256];
+
+            try
+            {
+                if (statx(here, path, 0, typeAndOwner, answer) != 0)
+                {
+                    return null;
+                }
+            }
+            catch (Exception exception) when (exception is EntryPointNotFoundException or DllNotFoundException)
+            {
+                return null;
+            }
+
+            // struct statx sieht auf jeder Architektur gleich aus: stx_uid ab 20, stx_gid ab 24, stx_mode ab 28.
+            return new Status(
+                (MemoryMarshal.Read<ushort>(answer.AsSpan(28)) & 0xF000) == regular,
+                MemoryMarshal.Read<uint>(answer.AsSpan(20)),
+                MemoryMarshal.Read<uint>(answer.AsSpan(24)));
+        }
+
+        [DllImport("libc")]
+        private static extern int statx(int directory, [MarshalAs(UnmanagedType.LPUTF8Str)] string path, int flags, uint mask, [Out] byte[] answer);
+
+        [DllImport("libc")]
+        public static extern int chown([MarshalAs(UnmanagedType.LPUTF8Str)] string path, uint owner, uint group);
     }
 }

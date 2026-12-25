@@ -61,7 +61,7 @@ public static class PathGuard
     /// Löst einen relativen Pfad gegen den Root auf. Liefert false, sobald der Pfad
     /// den Root verlassen würde - egal ob über "..", einen absoluten Pfad oder einen Symlink.
     /// </summary>
-    public static bool TryResolve(string basePath, string? relativePath, out string fullPath, bool allowLinksOutside = false)
+    public static bool TryResolve(string basePath, string? relativePath, out string fullPath)
     {
         fullPath = string.Empty;
 
@@ -95,7 +95,8 @@ public static class PathGuard
             return false;
         }
 
-        if (!allowLinksOutside && Follow(root, candidate) is null)
+        // Verglichen werden die wirklichen Orte: ein Link irgendwo auf dem Weg führt genauso hinaus wie "..".
+        if (RealPath(root) is not { } realRoot || RealPath(candidate) is not { } realCandidate || !IsInside(realRoot, realCandidate))
         {
             return false;
         }
@@ -123,25 +124,39 @@ public static class PathGuard
         return candidate.StartsWith(prefix, Comparison);
     }
 
-    /// <summary>Wo ein Pfad wirklich hinführt: derselbe Ort ohne einen Link auf dem Weg. Null, wenn sich das nicht klären lässt.</summary>
-    public static string? RealPath(string fullPath)
-        => Path.GetPathRoot(fullPath) is { Length: > 0 } root ? Follow(root, fullPath) : null;
-
     /// <summary>
-    /// Folgt jedem Link auf dem Weg, nicht nur dem letzten: "Link/Datei.txt" führt genauso hinaus wie der Link selbst.
-    /// Null, sobald es aus dem Root hinausgeht. Was es nicht gibt, gilt als unverdächtig (z. B. beim Anlegen).
+    /// Wo ein Pfad wirklich hinführt: derselbe Ort ohne einen Link auf dem Weg. Null, wenn sich das nicht klären lässt.
+    /// Gegangen wird wie im Kernel, Abschnitt für Abschnitt: ".." im Text eines Links verlässt den Ordner, in dem man gerade wirklich steht.
+    /// Den Text vorher zu kürzen, machte aus "b/.." nichts - auch dann, wenn "b" selbst ein Link nach draußen ist.
+    /// Was es nicht gibt, gilt als unverdächtig (z. B. beim Anlegen).
     /// </summary>
-    private static string? Follow(string root, string candidate)
+    public static string? RealPath(string fullPath)
     {
-        // Bei "/" und "C:\" gehört das Trennzeichen zum Root.
-        var separators = new[] { Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar };
-        var rest = new Stack<string>(candidate[root.Length..].Split(separators, StringSplitOptions.RemoveEmptyEntries).Reverse());
-        var current = root;
+        var current = Path.GetPathRoot(fullPath);
+
+        if (string.IsNullOrEmpty(current))
+        {
+            return null;
+        }
+
+        var rest = new Stack<string>();
+        Push(rest, fullPath[current.Length..]);
 
         // Ein Link kann auf den nächsten zeigen; ein Kreis endet hier.
-        for (var links = 0; rest.Count > 0;)
+        for (var links = 0; rest.TryPop(out var segment);)
         {
-            var next = Path.Combine(current, rest.Pop());
+            if (segment is ".")
+            {
+                continue;
+            }
+
+            if (segment is "..")
+            {
+                current = Path.GetDirectoryName(current) ?? current;
+                continue;
+            }
+
+            var next = Path.Combine(current, segment);
             string? link;
 
             try
@@ -160,53 +175,29 @@ public static class PathGuard
                 continue;
             }
 
-            var target = Path.GetFullPath(Path.Combine(current, link));
-            if (++links > MaxLinks || !IsInside(root, target))
+            if (++links > MaxLinks)
             {
                 return null;
             }
 
-            // Auch der Weg zum Ziel kann über Links führen, also noch einmal von vorn.
-            foreach (var segment in target[root.Length..].Split(separators, StringSplitOptions.RemoveEmptyEntries).Reverse())
+            // Ein absolutes Ziel beginnt wieder oben, ein relatives in dem Ordner, in dem der Link liegt.
+            if (Path.GetPathRoot(link) is { Length: > 0 } root)
             {
-                rest.Push(segment);
+                current = root;
+                link = link[root.Length..];
             }
 
-            current = root;
+            Push(rest, link);
         }
 
         return current;
     }
 
-    /// <summary>
-    /// Folgt Symlinks bis zum Ziel und prüft, ob dieses noch im Root liegt.
-    /// Existiert der Pfad nicht, gilt er als unverdächtig (z. B. beim Anlegen).
-    /// </summary>
-    public static bool IsLinkTargetInside(string root, string fullPath)
+    private static void Push(Stack<string> rest, string path)
     {
-        try
+        foreach (var segment in path.Split([Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar], StringSplitOptions.RemoveEmptyEntries).Reverse())
         {
-            FileSystemInfo? target = Directory.Exists(fullPath)
-                ? new DirectoryInfo(fullPath).ResolveLinkTarget(returnFinalTarget: true)
-                : File.Exists(fullPath)
-                    ? new FileInfo(fullPath).ResolveLinkTarget(returnFinalTarget: true)
-                    : null;
-
-            if (target is null)
-            {
-                return true;
-            }
-
-            return IsInside(Path.TrimEndingDirectorySeparator(Path.GetFullPath(root)), Path.GetFullPath(target.FullName));
-        }
-        catch (IOException)
-        {
-            // Kaputter Link: lieber nicht ausliefern.
-            return false;
-        }
-        catch (UnauthorizedAccessException)
-        {
-            return false;
+            rest.Push(segment);
         }
     }
 }
