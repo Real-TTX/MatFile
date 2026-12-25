@@ -402,10 +402,15 @@ public sealed class WebDavStorageTests : IAsyncLifetime
     {
         _answer = http =>
         {
-            Assert.True(http.Request.Method == "DELETE" || http.Request.Headers["Depth"] == "1");
-            return http.Request.Method == "DELETE"
-                ? Task.CompletedTask
-                : MultiStatusAsync(http, hrefs.Select((href, index) => index == 0 ? Folder(href) : FileAt(href, string.Empty)).ToArray());
+            if (http.Request.Method == "DELETE")
+            {
+                // Wie nginx: ein Ordner heißt nur mit Schrägstrich so.
+                http.Response.StatusCode = http.Request.Path == "/Alt/" ? StatusCodes.Status204NoContent : StatusCodes.Status409Conflict;
+                return Task.CompletedTask;
+            }
+
+            Assert.Equal("1", http.Request.Headers["Depth"]);
+            return MultiStatusAsync(http, hrefs.Select((href, index) => index == 0 ? Folder(href) : FileAt(href, string.Empty)).ToArray());
         };
 
         Assert.Equal(deletes, await Storage().DeleteEmptyDirectoryAsync("Alt"));

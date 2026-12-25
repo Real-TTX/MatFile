@@ -417,7 +417,9 @@ public sealed class WebDavStorageProvider : IStorageProvider
             return false;
         }
 
-        await DeleteAsync(normalized, cancellationToken);
+        // Mit Schrägstrich: ohne ihn lehnt nginx einen Ordner ab.
+        using var response = await SendAsync("DELETE", uri, WorkLimit, cancellationToken);
+        await EnsureDoneAsync(response, normalized, cancellationToken);
         return true;
     }
 
