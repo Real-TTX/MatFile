@@ -303,6 +303,13 @@ public sealed class LocalStorageProvider : IStorageProvider, IPermissionStorage,
         }
     }
 
+    /// <summary>
+    /// Gibt einer Datei Besitzer und Gruppe einer anderen. False, wo MatFile das nicht darf: eine Datei verschenken kann nur root,
+    /// und manches Netzlaufwerk lässt auch den nicht gelten.
+    /// </summary>
+    public bool TryTakeOwner(string relativePath, string fromPath)
+        => Unix.Stat(Resolve(fromPath)) is { } old && Unix.chown(Resolve(relativePath), old.Owner, old.Group) == 0;
+
     public Task<bool> DeleteEmptyDirectoryAsync(string relativePath, CancellationToken cancellationToken = default)
     {
         var normalized = PathGuard.Normalize(relativePath);

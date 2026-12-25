@@ -417,6 +417,22 @@ public sealed class WebDavStorageTests : IAsyncLifetime
         Assert.Equal(deletes, _methods.Contains("DELETE"));
     }
 
+    [Theory]
+    [InlineData(true)]
+    // Ein echter Konflikt bleibt einer.
+    [InlineData(false)]
+    public async Task A_folder_is_deleted_where_only_its_address_with_a_slash_counts(bool isFolder)
+    {
+        _answer = http =>
+        {
+            http.Response.StatusCode = isFolder && http.Request.Path == "/Alt/" ? StatusCodes.Status204NoContent : StatusCodes.Status409Conflict;
+            return Task.CompletedTask;
+        };
+
+        var failure = await Record.ExceptionAsync(() => Storage().DeleteAsync("Alt"));
+        Assert.Equal(isFolder ? null : "conflict", (failure as StorageException)?.Code);
+    }
+
     [Fact]
     public async Task What_is_no_folder_is_not_deleted_as_an_empty_one()
     {

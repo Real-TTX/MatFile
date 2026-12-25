@@ -276,10 +276,11 @@ public sealed class FileWriter(UploadLocks locks, ILogger<FileWriter> logger)
                 return false;
             }
 
-            var isSameOwner = before is { Owner: not null, Group: not null } && (before.Owner, before.Group) == (now.Owner, now.Group);
+            var isSameOwner = provider is LocalStorageProvider local
+                ? local.TryTakeOwner(hidden, path)
+                : before is { Owner: not null, Group: not null } && (before.Owner, before.Group) == (now.Owner, now.Group);
 
-            // Läuft MatFile als root, übernimmt der lokale Speicherort beim Verschieben auch den Besitzer.
-            if (!isSameOwner && !(provider.StorageType == StorageType.Local && Environment.IsPrivilegedProcess))
+            if (!isSameOwner)
             {
                 return false;
             }

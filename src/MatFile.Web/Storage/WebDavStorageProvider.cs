@@ -433,6 +433,15 @@ public sealed class WebDavStorageProvider : IStorageProvider
         }
 
         using var response = await SendAsync("DELETE", Resolve(normalized), WorkLimit, cancellationToken);
+
+        if (response.StatusCode == HttpStatusCode.Conflict)
+        {
+            // So lehnt nginx einen Ordner ab, dessen Adresse nicht mit einem Schrägstrich endet.
+            using var asFolder = await SendAsync("DELETE", Resolve(normalized, asDirectory: true), WorkLimit, cancellationToken);
+            await EnsureDoneAsync(asFolder, normalized, cancellationToken);
+            return;
+        }
+
         await EnsureDoneAsync(response, normalized, cancellationToken);
     }
 

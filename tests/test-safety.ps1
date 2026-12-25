@@ -176,10 +176,21 @@ $state = On-Disk 'Lokal' "cat echt/e.txt; echo; readlink zeiger.txt"
 Add-Result "Lokal: Ueberschreiben trifft die Datei hinter dem Link" ($sent -eq 'ok' -and $state -eq 'neuer inhalt|echt/e.txt') "$sent $state"
 On-Disk 'Lokal' "rm -rf ./* /geheim" | Out-Null
 
-On-Disk 'Lokal' "echo x > a.txt; chmod 640 a.txt" | Out-Null
+On-Disk 'Lokal' "echo x > a.txt; chown 1234:1235 a.txt; chmod 640 a.txt; ln a.txt alt" | Out-Null
 $sent = Upload $id['Lokal'] '' 'a.txt' 'y' $true
-$state = On-Disk 'Lokal' "stat -c %a a.txt; cat a.txt"
-Add-Result "Lokal: Ueberschreiben behaelt die Rechte der Datei" ($sent -eq 'ok' -and $state -eq '640|y') "$sent $state"
+$state = On-Disk 'Lokal' "stat -c '%a %u:%g' a.txt; cat a.txt; echo; cat alt"
+Add-Result "Lokal: Ueberschreiben tauscht in einem Zug, Besitzer und Rechte bleiben" ($sent -eq 'ok' -and $state -eq '640 1234:1235|y|x') "$sent $state"
+
+# Ein Ordner-Link wandert selbst: am Ziel liegen die Dateien, an der Quelle fehlt nur der Link.
+foreach ($name in 'SFTP', 'FTP') {
+    On-Disk $name "rm -rf ./*; mkdir -p projekte/2026 && echo plan > projekte/2026/plan.txt && ln -s projekte/2026 aktuell" | Out-Null
+    On-Disk 'Lokal' "rm -rf ./*" | Out-Null
+    $moved = Run-Job '/api/fs/transfer' @{ sourceRootId = $id[$name]; paths = @('aktuell'); targetRootId = $id['Lokal']; targetPath = ''; move = $true; overwrite = $false }
+    $state = On-Disk $name "INHALT; cat projekte/2026/plan.txt"
+    $there = On-Disk 'Lokal' "cat aktuell/plan.txt"
+    Add-Result "${name}: Verschobener Ordner-Link laesst sein Ziel in Ruhe" ($state -eq 'projekte|plan' -and $moved -eq 'Completed' -and $there -eq 'plan') "$moved $state $there"
+    On-Disk $name "rm -rf ./*" | Out-Null
+}
 
 # --- Speicherorte, die ineinander liegen ------------------------------------
 On-Disk 'Lokal' "rm -rf ./*; mkdir -p innen fotos; echo bild > innen/bild.jpg; echo bild > fotos/bild.jpg" | Out-Null
