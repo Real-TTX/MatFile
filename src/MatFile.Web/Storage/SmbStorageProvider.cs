@@ -657,6 +657,9 @@ public sealed class SmbStorageProvider : IStorageProvider, IStorageSpace
         }
     }
 
+    public Task<bool> DeleteEmptyDirectoryAsync(string relativePath, CancellationToken cancellationToken = default)
+        => throw new NotImplementedException();
+
     public Task DeleteAsync(string relativePath, CancellationToken cancellationToken = default)
     {
         var normalized = PathGuard.Normalize(relativePath);

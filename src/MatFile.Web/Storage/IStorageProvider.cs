@@ -19,7 +19,10 @@ public interface IStorageProvider
     /// <summary>Einzelner Eintrag oder null, wenn er nicht existiert.</summary>
     Task<StorageEntry?> GetAsync(string relativePath, CancellationToken cancellationToken = default);
 
-    /// <summary>Öffnet eine Datei zum Lesen (Download, Vorschau, Streaming).</summary>
+    /// <summary>
+    /// Öffnet eine Datei zum Lesen (Download, Vorschau, Streaming). Endet der Strom, dann ist die Datei zu Ende:
+    /// bricht die Gegenstelle mittendrin ab, wirft das Lesen einen Fehler - sonst gälte eine halbe Datei als ganze.
+    /// </summary>
     Task<Stream> OpenReadAsync(string relativePath, CancellationToken cancellationToken = default)
         => OpenReadAsync(relativePath, 0, cancellationToken);
 
@@ -28,15 +31,23 @@ public interface IStorageProvider
 
     // ---------------------------------------------------------------- Schreibend
 
-    /// <summary>Öffnet eine Datei zum Schreiben. Fehlende Ordner werden angelegt.</summary>
+    /// <summary>
+    /// Öffnet eine Datei zum Schreiben. Fehlende Ordner darunter werden angelegt, der Speicherort selbst nie.
+    /// Ohne <paramref name="overwrite"/> bleibt eine vorhandene Datei, wie sie ist ("conflict") - soweit das Protokoll es hergibt, entscheidet das der Server.
+    /// Erst das Schließen sagt, ob alles angekommen ist. Ist <paramref name="cancellationToken"/> bis dahin abgebrochen, wird nichts mehr abgeschickt,
+    /// was noch aussteht: so sagt, wer schreibt, dass sein Inhalt unvollständig ist.
+    /// </summary>
     Task<Stream> OpenWriteAsync(string relativePath, bool overwrite, CancellationToken cancellationToken = default);
 
     Task<StorageEntry> CreateDirectoryAsync(string relativePath, CancellationToken cancellationToken = default);
 
-    /// <summary>Benennt einen Eintrag im selben Ordner um.</summary>
+    /// <summary>Benennt einen Eintrag im selben Ordner um. Ein vorhandener anderer Eintrag bleibt immer stehen ("conflict").</summary>
     Task<StorageEntry> RenameAsync(string relativePath, string newName, CancellationToken cancellationToken = default);
 
-    /// <summary>Verschiebt innerhalb desselben Speicherorts.</summary>
+    /// <summary>
+    /// Verschiebt innerhalb desselben Speicherorts. Mit <paramref name="overwrite"/> ersetzt eine Datei eine Datei, und zwar so, dass bei einem
+    /// Fehler die alte oder die neue ganz da ist. Ein Ordner als Ziel ist immer ein "conflict" - er wird nie gelöscht, um Platz zu machen.
+    /// </summary>
     Task MoveAsync(string sourcePath, string targetPath, bool overwrite, CancellationToken cancellationToken = default);
 
     /// <summary>
@@ -52,5 +63,12 @@ public interface IStorageProvider
     /// </summary>
     bool HasFixedEntries(string? relativePath) => false;
 
+    /// <summary>Löscht einen Eintrag, einen Ordner mit allem darin. Ein Link wird selbst gelöscht, nie das, wohin er zeigt.</summary>
     Task DeleteAsync(string relativePath, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Löscht einen Ordner nur, wenn wirklich nichts mehr darin ist - auch nichts, was <see cref="ListAsync"/> verschweigt.
+    /// False, wenn er deshalb stehen bleibt.
+    /// </summary>
+    Task<bool> DeleteEmptyDirectoryAsync(string relativePath, CancellationToken cancellationToken = default);
 }

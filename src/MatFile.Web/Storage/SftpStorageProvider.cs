@@ -276,6 +276,9 @@ public sealed class SftpStorageProvider : IStorageProvider, IPermissionStorage, 
         return entry;
     }
 
+    public Task<bool> DeleteEmptyDirectoryAsync(string relativePath, CancellationToken cancellationToken = default)
+        => throw new NotImplementedException();
+
     public Task DeleteAsync(string relativePath, CancellationToken cancellationToken = default)
     {
         var normalized = PathGuard.Normalize(relativePath);

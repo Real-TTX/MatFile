@@ -235,6 +235,31 @@ public sealed class LocalStorageProvider : IStorageProvider, IPermissionStorage,
         return Task.CompletedTask;
     }
 
+    public Task<bool> DeleteEmptyDirectoryAsync(string relativePath, CancellationToken cancellationToken = default)
+    {
+        var normalized = PathGuard.Normalize(relativePath);
+
+        if (normalized.Length == 0)
+        {
+            throw StorageException.InvalidPath(normalized);
+        }
+
+        var fullPath = Resolve(normalized);
+
+        if (!Directory.Exists(fullPath))
+        {
+            throw StorageException.NotFound(normalized);
+        }
+
+        if (Directory.EnumerateFileSystemEntries(fullPath).Any())
+        {
+            return Task.FromResult(false);
+        }
+
+        Schreibend(() => Directory.Delete(fullPath, recursive: false));
+        return Task.FromResult(true);
+    }
+
     public Task DeleteAsync(string relativePath, CancellationToken cancellationToken = default)
     {
         var normalized = PathGuard.Normalize(relativePath);

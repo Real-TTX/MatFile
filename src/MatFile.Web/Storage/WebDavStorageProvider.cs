@@ -345,6 +345,9 @@ public sealed class WebDavStorageProvider : IStorageProvider
         EnsureSuccess(response, target);
     }
 
+    public Task<bool> DeleteEmptyDirectoryAsync(string relativePath, CancellationToken cancellationToken = default)
+        => throw new NotImplementedException();
+
     public async Task DeleteAsync(string relativePath, CancellationToken cancellationToken = default)
     {
         var normalized = PathGuard.Normalize(relativePath);
