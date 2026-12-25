@@ -59,7 +59,8 @@ all; `maxFileBytes` is missing when there is no limit. An app shows a button onl
 - `eTag` (files only, with its quotes) is made of size and time of the last change; there is no checksum, except in one answer ("Uploading").
 - `size`, `contentType` and `eTag` belong to files. `modifiedAt` is missing where nobody was asked for it: at a storage location and at the `folder` of a list.
 - `location` is the path of the folder the item lies in, beginning with the name of the storage location; `/` for a storage location itself.
-- `can` stands in a list and in the answer of a single item: what the person may do **there** – some of `download`, `upload`, `createFolder`, `rename`, `delete`.
+- `can` stands in a list, in the answer of a single item and at every hit of a search: what the person may do **there** – some of `download`, `upload`, `createFolder`,
+  `rename`, `delete`. The items of a list do not repeat it. At a file `upload` and `createFolder` mean the folder it lies in.
 
 | Call | Notes |
 |---|---|
@@ -70,7 +71,7 @@ all; `maxFileBytes` is missing when there is no limit. An app shows a button onl
 | `POST /items/{id}/rename` `{name}` | the item with its new id |
 | `DELETE /items/{id}` | for good. `204` when it is done; a folder that takes longer: `202 {id, status, percent}`, then `GET /jobs/{id}` |
 | `GET /jobs/{id}` | `{id, status, percent, message?}`, `status`: `Pending`, `Running`, `Completed`, `Failed`, `Cancelled` |
-| `GET /search?q=&parentId=&offset=&limit=` | `{items, total, offset, limit, isPartial}`: names that contain `q`, below a folder or in every location the person may see. `isPartial`: the search stopped early (time or number), a newer one took its place, or a location did not answer: there may be more. Below two characters the page is empty |
+| `GET /search?q=&parentId=&offset=&limit=` | `{items, total, offset, limit, isPartial}`: names that contain `q`, below a folder or in every location the person may see, each with its own `can` (servers up to 1.0.27 leave it out). `isPartial`: the search stopped early (time or number), a newer one took its place, or a location did not answer: there may be more. Below two characters the page is empty |
 
 A storage location itself cannot be renamed or deleted here (`403`); neither can the shares of an SMB server that is connected as a whole, and nothing can be created beside them.
 

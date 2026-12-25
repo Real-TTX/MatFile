@@ -224,7 +224,7 @@ public sealed partial class AppsApiTests : IClassFixture<AppsSite>, IDisposable
         ];
         Assert.Equal(expected, Words((await OkAsync(await app.GetAsync($"{Files}/items?parentId={Id("")}"))).GetProperty("can")));
         Assert.Equal(expected, Words((await OkAsync(await app.GetAsync($"{Files}/items/{Id("a.txt")}"))).GetProperty("can")));
-        Assert.Equal(1, (await OkAsync(await app.GetAsync(Files + "/search?q=a.txt"))).GetProperty("total").GetInt32());
+        Assert.Equal(expected, Words((await OkAsync(await app.GetAsync(Files + "/search?q=a.txt"))).GetProperty("items").EnumerateArray().Single().GetProperty("can")));
 
         async Task CheckAsync(string right, HttpStatusCode status, HttpResponseMessage answer)
         {
@@ -399,11 +399,13 @@ public sealed partial class AppsApiTests : IClassFixture<AppsSite>, IDisposable
         Assert.Equal(["Rechnungen", "Rechnung 1.pdf", "rechnung 9.pdf", "Rechnung 10.pdf"], page.GetProperty("items").EnumerateArray().Select(i => Text(i, "name")));
         Assert.False(page.GetProperty("isPartial").GetBoolean());
 
-        // Ein Treffer ist dasselbe Element wie in der Liste.
+        // Ein Treffer ist dasselbe Element, das eine einzelne Frage danach nennt.
         var hit = page.GetProperty("items")[2];
         Assert.Equal((Id("2026/rechnung 9.pdf"), $"/{_name}/2026", 2), (Text(hit, "id"), Text(hit, "location"), hit.GetProperty("size").GetInt64()));
-        var listed = (await OkAsync(await app.GetAsync($"{Files}/items?parentId={Id("2026")}"))).GetProperty("items").EnumerateArray().Single(i => Text(i, "name") == "rechnung 9.pdf");
-        Assert.Equal(listed.GetRawText(), hit.GetRawText());
+        foreach (var one in page.GetProperty("items").EnumerateArray())
+        {
+            Assert.Equal((await OkAsync(await app.GetAsync($"{Files}/items/{Text(one, "id")}"))).GetRawText(), one.GetRawText());
+        }
 
         page = await OkAsync(await app.GetAsync($"{Files}/search?q=rechnung&parentId={Id("2026")}"));
         Assert.Equal(["rechnung 9.pdf"], page.GetProperty("items").EnumerateArray().Select(i => Text(i, "name")));
@@ -415,6 +417,28 @@ public sealed partial class AppsApiTests : IClassFixture<AppsSite>, IDisposable
         Assert.Equal(0, (await OkAsync(await app.GetAsync(Files + "/search"))).GetProperty("total").GetInt32());
         await ErrorAsync(await app.GetAsync($"{Files}/search?q=rechnung&parentId={Id("Rechnung 10.pdf")}"), HttpStatusCode.NotFound);
         Assert.NotEqual(0, second);
+    }
+
+    [Fact]
+    public async Task Every_hit_says_what_may_be_done_there()
+    {
+        Write("Vertrag.pdf", "x");
+        File.WriteAllText(Path.Combine(_outside, "Vertrag alt.pdf"), "x");
+        Directory.CreateDirectory(Path.Combine(_outside, "Verträge", "Vertragsentwurf"));
+        var second = AddRoot("Nur ansehen", _outside);
+        var role = _site.AddRole("apps-hits", Permission.UseExplorer);
+        var app = await PersonAsync("apps-hits", role, RootPermissions.Full);
+        _site.Db(db =>
+        {
+            db.RootAccess.Add(new RootAccess { RoleId = role, StorageRootId = second, CanRead = true, CanDownload = true });
+            return db.SaveChanges();
+        });
+
+        var hits = (await OkAsync(await app.GetAsync(Files + "/search?q=vertrag"))).GetProperty("items").EnumerateArray().ToDictionary(i => Text(i, "name"), i => Words(i.GetProperty("can")));
+        Assert.Equal(3, hits.Count);
+        Assert.Equal(["download", "upload", "createFolder", "rename", "delete"], hits["Vertrag.pdf"]);
+        Assert.Equal(["download"], hits["Vertrag alt.pdf"]);
+        Assert.Equal(["download"], hits["Vertragsentwurf"]);
     }
 
     [Fact]

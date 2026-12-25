@@ -166,17 +166,11 @@ public sealed class AppFiles(
     public async Task<AppItem> GetAsync(AppCaller caller, string id, CancellationToken cancellationToken)
     {
         var (place, path) = await OpenAsync(caller, id);
-        var isLocation = path.Length == 0;
-        var entry = isLocation ? null : await RequireEntryAsync(place, path, cancellationToken);
-        var folder = entry is { IsDirectory: false } ? PathGuard.GetParent(path) : path;
+        var entry = path.Length == 0 ? null : await RequireEntryAsync(place, path, cancellationToken);
 
-        return (entry is null ? LocationOf(place.Root.Id, place.Root.Name) : place.Item(entry)) with
-        {
-            Can = Can(
-                place.Rights,
-                canAdd: !place.Provider.HasFixedEntries(folder),
-                canChange: !isLocation && !place.Provider.HasFixedEntries(PathGuard.GetParent(path)))
-        };
+        return entry is null
+            ? LocationOf(place.Root.Id, place.Root.Name) with { Can = Can(place.Rights, canAdd: !place.Provider.HasFixedEntries(path), canChange: false) }
+            : ItemWithCan(place, entry);
     }
 
     public async Task<AppFileContent> ContentAsync(AppCaller caller, string id, CancellationToken cancellationToken)
@@ -237,7 +231,7 @@ public sealed class AppFiles(
         var (hits, isPartial) = await search.FindAsync(
             caller.UserId, places.Select(p => new SearchService.SearchPlace(p.Place.Root.Id, p.Place.Provider, p.Path)).ToList(), query, cancellationToken);
 
-        var names = places.ToDictionary(p => p.Place.Root.Id, p => p.Place.Root.Name);
+        var byRoot = places.ToDictionary(p => p.Place.Root.Id, p => p.Place);
         var found = hits.Where(hit => AppItemId.LeadsBack(hit.RootId, hit.Hit.Path, hit.Hit.Name)).ToList();
         var items = found
             .OrderByDescending(hit => hit.Hit.IsDirectory)
@@ -246,7 +240,8 @@ public sealed class AppFiles(
             .ThenBy(hit => hit.Hit.Path, StringComparer.Ordinal)
             .Skip(offset)
             .Take(limit)
-            .Select(hit => ItemOf(hit.RootId, names[hit.RootId],
+            // Treffer kommen aus vielen Ordnern und Speicherorten: jeder sagt selbst, was die Person dort darf.
+            .Select(hit => ItemWithCan(byRoot[hit.RootId],
                 new StorageEntry(hit.Hit.Name, hit.Hit.Path, hit.Hit.IsDirectory, hit.Hit.Size, hit.Hit.Modified)))
             .ToList();
 
@@ -535,6 +530,20 @@ public sealed class AppFiles(
     private static IOrderedEnumerable<StorageEntry> By<T>(
         IOrderedEnumerable<StorageEntry> entries, Func<StorageEntry, T> key, IComparer<T>? comparer, bool descending)
         => descending ? entries.ThenByDescending(key, comparer) : entries.ThenBy(key, comparer);
+
+    /// <summary>Ein einzelnes Element und was die Person damit darf; an einer Datei gelten Hochladen und Neuer Ordner für ihren Ordner.</summary>
+    private static AppItem ItemWithCan(Place place, StorageEntry entry)
+    {
+        var parent = PathGuard.GetParent(entry.Path);
+
+        return place.Item(entry) with
+        {
+            Can = Can(
+                place.Rights,
+                canAdd: !place.Provider.HasFixedEntries(entry.IsDirectory ? entry.Path : parent),
+                canChange: !place.Provider.HasFixedEntries(parent))
+        };
+    }
 
     private static List<string> Can(RootPermissions rights, bool canAdd, bool canChange)
     {

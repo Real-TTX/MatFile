@@ -158,6 +158,8 @@ foreach ($name in 'Lokal', 'SFTP', 'FTP', 'SMB', 'Server', 'WebDAV') {
         $gone = App DELETE "/files/items/$($share.id)"
         Add-Result "${name}: Freigaben stehen fest" (
             $null -ne $share -and @($root.Data.can) -notcontains 'delete' -and $beside.Status -eq 403 -and $gone.Status -eq 403) "neben=$($beside.Status) loeschen=$($gone.Status)"
+        $hit = @((App GET "/files/search?q=daten&parentId=$($place.id)").Data.items | Where-Object { $_.id -eq $share.id })
+        Add-Result "${name}: Suchtreffer weiss, dass die Freigabe feststeht" ($hit.Count -eq 1 -and (@($hit[0].can) -join ',') -eq 'download,upload,createFolder') "can=$(@($hit[0].can) -join ',')"
         $place = $share
         $root = App GET "/files/items?parentId=$($place.id)"
     }
@@ -237,7 +239,7 @@ foreach ($name in 'Lokal', 'SFTP', 'FTP', 'SMB', 'Server', 'WebDAV') {
         "$($renamed.Status) $($case.Status) $($clash.Status) $($old.Status) $((Names $in) -join ', ')")
 
     $found = App GET "/files/search?q=GROSS&parentId=$($place.id)"
-    Add-Result "${name}: Suche" (@($found.Data.items).Count -eq 1 -and $found.Data.items[0].id -eq $finish.Data.id) "total=$($found.Data.total) partial=$($found.Data.isPartial)"
+    Add-Result "${name}: Suche" (@($found.Data.items).Count -eq 1 -and $found.Data.items[0].id -eq $finish.Data.id -and @($found.Data.items[0].can) -contains 'delete') "total=$($found.Data.total) partial=$($found.Data.isPartial)"
 
     # Aufraeumen: eine Datei, dann der Ordner mit allem darin
     $deleted = Remove-Item-App $case.Data.id
