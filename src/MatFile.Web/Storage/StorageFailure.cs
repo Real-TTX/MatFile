@@ -18,7 +18,8 @@ public static class StorageFailure
         AggregateException { InnerException: { } inner } => CodeOf(inner),
         UnauthorizedAccessException or SftpPermissionDeniedException => "access_denied",
         FileNotFoundException or DirectoryNotFoundException or SftpPathNotFoundException => "not_found",
-        PathTooLongException => "invalid_name",
+        // Was der Filter von FluentFTP ablehnt, lehnt er auch beim nächsten Mal ab: das ist keine Störung.
+        PathTooLongException or FtpSanitizeException => "invalid_name",
         IOException io when IsDiskFull(io) => "space_full",
         FtpCommandException { CompletionCode: "452" or "552" } => "space_full",
         // 550 heißt auch "gibt es nicht" - das haben die Anbieter aber gerade erst geprüft.

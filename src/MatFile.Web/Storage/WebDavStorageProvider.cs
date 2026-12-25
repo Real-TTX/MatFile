@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Net;
 using System.Net.Http.Headers;
+using System.Runtime.ExceptionServices;
 using System.Text;
 using System.Xml.Linq;
 using MatFile.Web.Data;
@@ -43,7 +44,7 @@ public sealed class WebDavStorageProvider : IStorageProvider
 
     public StorageType StorageType => StorageType.WebDav;
 
-    /// <summary>So lange darf der Server für eine Auskunft brauchen.</summary>
+    /// <summary>So lange darf der Server für eine Auskunft brauchen, und so lange darf er mitten in einem Inhalt schweigen.</summary>
     public TimeSpan AnswerLimit { get; init; } = TimeSpan.FromSeconds(30);
 
     /// <summary>
@@ -130,21 +131,64 @@ public sealed class WebDavStorageProvider : IStorageProvider
 
     private static void EnsureSuccess(HttpResponseMessage response, string path)
     {
-        if (response.IsSuccessStatusCode)
+        if (!response.IsSuccessStatusCode)
+        {
+            throw FailureOf(response.StatusCode, path);
+        }
+    }
+
+    private static StorageException FailureOf(HttpStatusCode status, string path) => status switch
+    {
+        HttpStatusCode.NotFound => StorageException.NotFound(path),
+        HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden => StorageException.AccessDenied(),
+        HttpStatusCode.Conflict or HttpStatusCode.PreconditionFailed => StorageException.Conflict(path),
+        HttpStatusCode.Locked => StorageException.Locked(path),
+        HttpStatusCode.InsufficientStorage => StorageException.SpaceFull(),
+        _ => new StorageException("remote_error", $"{(int)status} {status}")
+    };
+
+    /// <summary>
+    /// Nach DELETE und MOVE. 207 zählt sonst als Erfolg, heißt hier aber: etwas im Ordner blieb stehen, etwa weil es jemand offen hat.
+    /// </summary>
+    private async Task EnsureDoneAsync(HttpResponseMessage response, string path, CancellationToken cancellationToken)
+    {
+        EnsureSuccess(response, path);
+
+        if (response.StatusCode != HttpStatusCode.MultiStatus)
         {
             return;
         }
 
-        throw response.StatusCode switch
+        var statuses = (await ReadXmlAsync(response, cancellationToken)).Descendants(Dav + "status").Select(StatusOf).ToList();
+
+        if (statuses.Count == 0)
         {
-            HttpStatusCode.NotFound => StorageException.NotFound(path),
-            HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden => StorageException.AccessDenied(),
-            HttpStatusCode.Conflict or HttpStatusCode.PreconditionFailed => StorageException.Conflict(path),
-            HttpStatusCode.Locked => StorageException.Locked(path),
-            HttpStatusCode.InsufficientStorage => StorageException.SpaceFull(),
-            _ => new StorageException("remote_error", $"{(int)response.StatusCode} {response.ReasonPhrase}")
-        };
+            throw FailureOf(response.StatusCode, path);
+        }
+
+        // 424 tragen die Ordner darüber: sie blieben nur wegen des eigentlichen Fehlers stehen.
+        var failure = statuses.Where(status => (int)status >= 400).OrderBy(status => status == HttpStatusCode.FailedDependency).FirstOrDefault();
+
+        if (failure != default)
+        {
+            throw FailureOf(failure, path);
+        }
     }
+
+    /// <summary>Aus "HTTP/1.1 423 Locked". Was sich nicht lesen lässt, ist kein Erfolg.</summary>
+    private static HttpStatusCode StatusOf(XElement status)
+        => int.TryParse(status.Value.Split(' ', StringSplitOptions.RemoveEmptyEntries).ElementAtOrDefault(1), out var code)
+            ? (HttpStatusCode)code
+            : HttpStatusCode.InternalServerError;
+
+    private async Task<XDocument> ReadXmlAsync(HttpResponseMessage response, CancellationToken cancellationToken)
+    {
+        await using var body = await ReadBodyAsync(response, cancellationToken);
+        return await XDocument.LoadAsync(body, LoadOptions.None, cancellationToken);
+    }
+
+    private async Task<Stream> ReadBodyAsync(HttpResponseMessage response, CancellationToken cancellationToken)
+        => new BodyStream(await response.Content.ReadAsStreamAsync(cancellationToken), AnswerLimit, cancellationToken);
 
     public async Task<bool> IsAvailableAsync(CancellationToken cancellationToken = default)
     {
@@ -176,27 +220,12 @@ public sealed class WebDavStorageProvider : IStorageProvider
         var normalized = PathGuard.Normalize(relativePath);
         var uri = Resolve(normalized, asDirectory: true);
 
-        using var response = await PropfindAsync(uri, "1", cancellationToken);
-        EnsureSuccess(response, normalized);
-
-        var document = XDocument.Parse(await response.Content.ReadAsStringAsync(cancellationToken));
         var entries = new List<StorageEntry>();
 
-        // Verglichen wird ohne Verschlüsselung: Klammern schreibt der eine Server aus, der andere als %28.
-        var selfPath = Uri.UnescapeDataString(uri.AbsolutePath.TrimEnd('/'));
-
-        foreach (var element in document.Descendants(Dav + "response"))
+        foreach (var element in await ReadFolderAsync(uri, normalized, cancellationToken))
         {
-            var href = element.Element(Dav + "href")?.Value;
-            if (string.IsNullOrEmpty(href))
-            {
-                continue;
-            }
-
-            var absolute = new Uri(_baseUri, href).AbsolutePath.TrimEnd('/');
-
             // Der Ordner selbst steht auch in der Antwort und wird übersprungen.
-            if (string.Equals(Uri.UnescapeDataString(absolute), selfPath, StringComparison.OrdinalIgnoreCase))
+            if (PathOf(element) is not { } absolute || IsAt(absolute, uri))
             {
                 continue;
             }
@@ -218,6 +247,21 @@ public sealed class WebDavStorageProvider : IStorageProvider
         return new StorageListing(normalized, PathGuard.GetParent(normalized), sorted);
     }
 
+    /// <summary>Alles, was der Server zu einem Ordner aufzählt: ihn selbst und was darin ist.</summary>
+    private async Task<List<XElement>> ReadFolderAsync(Uri uri, string normalized, CancellationToken cancellationToken)
+    {
+        using var response = await PropfindAsync(uri, "1", cancellationToken);
+        EnsureSuccess(response, normalized);
+        return (await ReadXmlAsync(response, cancellationToken)).Descendants(Dav + "response").ToList();
+    }
+
+    private string? PathOf(XElement response)
+        => response.Element(Dav + "href")?.Value is { Length: > 0 } href ? new Uri(_baseUri, href).AbsolutePath.TrimEnd('/') : null;
+
+    /// <summary>Verglichen wird ohne Verschlüsselung: Klammern schreibt der eine Server aus, der andere als %28.</summary>
+    private static bool IsAt(string path, Uri uri) => string.Equals(
+        Uri.UnescapeDataString(path), Uri.UnescapeDataString(uri.AbsolutePath.TrimEnd('/')), StringComparison.OrdinalIgnoreCase);
+
     public async Task<StorageEntry?> GetAsync(string relativePath, CancellationToken cancellationToken = default)
     {
         var normalized = PathGuard.Normalize(relativePath);
@@ -236,8 +280,7 @@ public sealed class WebDavStorageProvider : IStorageProvider
 
         EnsureSuccess(response, normalized);
 
-        var document = XDocument.Parse(await response.Content.ReadAsStringAsync(cancellationToken));
-        var element = document.Descendants(Dav + "response").FirstOrDefault();
+        var element = (await ReadXmlAsync(response, cancellationToken)).Descendants(Dav + "response").FirstOrDefault();
 
         if (element is null)
         {
@@ -269,7 +312,7 @@ public sealed class WebDavStorageProvider : IStorageProvider
         try
         {
             EnsureSuccess(response, normalized);
-            var stream = await response.Content.ReadAsStreamAsync(cancellationToken);
+            var stream = await ReadBodyAsync(response, cancellationToken);
 
             // Nicht jeder Server kennt Bereiche: dann kommt die ganze Datei, und der Anfang wird verworfen.
             var isPart = response.StatusCode == HttpStatusCode.PartialContent && response.Content.Headers.ContentRange?.From == start;
@@ -294,7 +337,7 @@ public sealed class WebDavStorageProvider : IStorageProvider
         await EnsureParentAsync(normalized, cancellationToken);
 
         // Der Inhalt wird zwischengepuffert und beim Schließen als PUT gesendet.
-        return new UploadStream(this, Resolve(normalized), normalized, cancellationToken);
+        return new UploadStream(this, Resolve(normalized), normalized, overwrite, cancellationToken);
     }
 
     public async Task<StorageEntry> CreateDirectoryAsync(string relativePath, CancellationToken cancellationToken = default)
@@ -336,17 +379,49 @@ public sealed class WebDavStorageProvider : IStorageProvider
 
         await EnsureParentAsync(target, cancellationToken);
 
+        // Mit "Overwrite: T" räumt der Server am Ziel alles weg, auch einen Ordner mit allem darin. Ersetzen darf aber nur eine Datei eine Datei.
+        if (overwrite
+            && await GetAsync(target, cancellationToken) is { } existing
+            && (existing.IsDirectory || await GetAsync(source, cancellationToken) is { IsDirectory: true }))
+        {
+            throw StorageException.Conflict(target);
+        }
+
         using var response = await SendAsync("MOVE", Resolve(source), WorkLimit, cancellationToken, headers =>
         {
             headers.Add("Destination", Resolve(target).AbsoluteUri);
             headers.Add("Overwrite", overwrite ? "T" : "F");
         });
 
-        EnsureSuccess(response, target);
+        await EnsureDoneAsync(response, target, cancellationToken);
     }
 
-    public Task<bool> DeleteEmptyDirectoryAsync(string relativePath, CancellationToken cancellationToken = default)
-        => throw new NotImplementedException();
+    public async Task<bool> DeleteEmptyDirectoryAsync(string relativePath, CancellationToken cancellationToken = default)
+    {
+        var normalized = PathGuard.Normalize(relativePath);
+
+        if (normalized.Length == 0)
+        {
+            throw StorageException.InvalidPath(normalized);
+        }
+
+        // WebDAV kennt kein "nur, wenn er leer ist", also wird unmittelbar davor nachgesehen. Gelöscht wird nur, wenn der Server
+        // genau diesen Ordner aufzählt und sonst nichts - auch nichts, was sich nicht deuten lässt.
+        var uri = Resolve(normalized, asDirectory: true);
+
+        if (await ReadFolderAsync(uri, normalized, cancellationToken) is not [var self]
+            || PathOf(self) is not { } path
+            || !IsAt(path, uri)
+            || !IsFolder(self))
+        {
+            return false;
+        }
+
+        // Mit Schrägstrich: ohne ihn lehnt nginx einen Ordner ab.
+        using var response = await SendAsync("DELETE", uri, WorkLimit, cancellationToken);
+        await EnsureDoneAsync(response, normalized, cancellationToken);
+        return true;
+    }
 
     public async Task DeleteAsync(string relativePath, CancellationToken cancellationToken = default)
     {
@@ -358,7 +433,7 @@ public sealed class WebDavStorageProvider : IStorageProvider
         }
 
         using var response = await SendAsync("DELETE", Resolve(normalized), WorkLimit, cancellationToken);
-        EnsureSuccess(response, normalized);
+        await EnsureDoneAsync(response, normalized, cancellationToken);
     }
 
     private async Task EnsureParentAsync(string normalized, CancellationToken cancellationToken)
@@ -384,10 +459,13 @@ public sealed class WebDavStorageProvider : IStorageProvider
         }
     }
 
+    private static bool IsFolder(XElement response)
+        => response.Descendants(Dav + "prop").FirstOrDefault()?.Element(Dav + "resourcetype")?.Element(Dav + "collection") is not null;
+
     private static StorageEntry ToEntry(XElement response, string name, string relativePath)
     {
         var prop = response.Descendants(Dav + "prop").FirstOrDefault();
-        var isDirectory = prop?.Element(Dav + "resourcetype")?.Element(Dav + "collection") is not null;
+        var isDirectory = IsFolder(response);
 
         long.TryParse(prop?.Element(Dav + "getcontentlength")?.Value, out var size);
 
@@ -405,25 +483,93 @@ public sealed class WebDavStorageProvider : IStorageProvider
         return new StorageEntry(name, relativePath, isDirectory, isDirectory ? 0 : size, modified, name.StartsWith('.'));
     }
 
-    /// <summary>Puffert den Inhalt und schickt ihn beim Schließen als PUT.</summary>
+    /// <summary>
+    /// Der Inhalt einer Antwort. Jedes Lesen hat seine Grenze, die ganze Übertragung keine: ein Server, der mittendrin ohne ein Wort
+    /// verschwindet, ließe sonst für immer warten, eine große Datei darf aber dauern.
+    /// </summary>
+    private sealed class BodyStream(Stream inner, TimeSpan limit, CancellationToken cancellation) : Stream
+    {
+        public override bool CanRead => inner.CanRead;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+
+        public override long Position
+        {
+            get => throw new NotSupportedException();
+            set => throw new NotSupportedException();
+        }
+
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            using var timer = CancellationTokenSource.CreateLinkedTokenSource(cancellation, cancellationToken);
+            timer.CancelAfter(limit);
+
+            try
+            {
+                return await inner.ReadAsync(buffer, timer.Token);
+            }
+            catch (OperationCanceledException) when (!cancellation.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+            {
+                throw new StorageException("connection_failed", "Timeout");
+            }
+        }
+
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+            => ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+
+        public override int Read(byte[] buffer, int offset, int count)
+            => ReadAsync(buffer.AsMemory(offset, count)).AsTask().GetAwaiter().GetResult();
+
+        public override void Flush()
+        {
+        }
+
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        public override async ValueTask DisposeAsync()
+        {
+            await inner.DisposeAsync();
+            GC.SuppressFinalize(this);
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                inner.Dispose();
+            }
+
+            base.Dispose(disposing);
+        }
+    }
+
+    /// <summary>Puffert den Inhalt und schickt ihn beim Schließen als PUT - aber nur, wenn er ganz ist.</summary>
     private sealed class UploadStream : Stream
     {
         private readonly WebDavStorageProvider _provider;
         private readonly Uri _uri;
         private readonly string _path;
-        private readonly string _tempFile;
+        private readonly bool _overwrite;
         private readonly FileStream _buffer;
         private readonly CancellationToken _cancellation;
 
-        public UploadStream(WebDavStorageProvider provider, Uri uri, string path, CancellationToken cancellation)
+        /// <summary>Ging ein Schreiben schief, etwa auf einer vollen Platte, fehlt etwas in der Mitte oder am Ende.</summary>
+        private ExceptionDispatchInfo? _failure;
+
+        public UploadStream(WebDavStorageProvider provider, Uri uri, string path, bool overwrite, CancellationToken cancellation)
         {
             _provider = provider;
             _uri = uri;
             _path = path;
+            _overwrite = overwrite;
             _cancellation = cancellation;
-            _tempFile = Path.Combine(Path.GetTempPath(), $"matfile-dav-{Guid.NewGuid():N}.tmp");
-            _buffer = new FileStream(_tempFile, FileMode.Create, FileAccess.ReadWrite, FileShare.None,
-                bufferSize: 64 * 1024, useAsync: true);
+
+            // Das System räumt die Datei selbst weg, auch wenn das Schließen auf einer vollen Platte scheitert.
+            _buffer = new FileStream(Path.Combine(Path.GetTempPath(), $"matfile-dav-{Guid.NewGuid():N}.tmp"),
+                FileMode.Create, FileAccess.ReadWrite, FileShare.None, bufferSize: 64 * 1024, FileOptions.Asynchronous | FileOptions.DeleteOnClose);
         }
 
         public override bool CanRead => false;
@@ -437,17 +583,43 @@ public sealed class WebDavStorageProvider : IStorageProvider
             set => throw new NotSupportedException();
         }
 
-        public override void Flush() => _buffer.Flush();
+        // Was gepuffert ist, schreibt spätestens das Schließen weg, und das meldet einen Fehler dann selbst.
+        public override void Flush()
+        {
+        }
+
         public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
         public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
         public override void SetLength(long value) => throw new NotSupportedException();
-        public override void Write(byte[] buffer, int offset, int count) => _buffer.Write(buffer, offset, count);
+
+        public override void Write(byte[] buffer, int offset, int count)
+        {
+            try
+            {
+                _buffer.Write(buffer, offset, count);
+            }
+            catch (Exception exception)
+            {
+                _failure = ExceptionDispatchInfo.Capture(exception);
+                throw;
+            }
+        }
 
         public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
-            => _buffer.WriteAsync(buffer, offset, count, cancellationToken);
+            => WriteAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
 
-        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
-            => _buffer.WriteAsync(buffer, cancellationToken);
+        public override async ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            try
+            {
+                await _buffer.WriteAsync(buffer, cancellationToken);
+            }
+            catch (Exception exception)
+            {
+                _failure = ExceptionDispatchInfo.Capture(exception);
+                throw;
+            }
+        }
 
         private bool _sent;
 
@@ -463,20 +635,28 @@ public sealed class WebDavStorageProvider : IStorageProvider
 
             try
             {
-                // Wer mittendrin abgebrochen hat, will den halben Inhalt nicht auf dem Server haben.
-                // Was einmal unterwegs ist, kommt dagegen an - auch wenn inzwischen niemand mehr wartet.
+                // Ein halber Inhalt ersetzt keine ganze Datei. Was einmal unterwegs ist, kommt dagegen an - auch wenn inzwischen
+                // niemand mehr wartet.
+                _failure?.Throw();
                 _cancellation.ThrowIfCancellationRequested();
                 await _buffer.FlushAsync();
 
+                // Bis hierher können Minuten vergangen sein: ob der Name noch frei ist, entscheidet der Server mit dem Hochladen.
                 using var response = await _provider.SendAsync("PUT", _uri, _provider.WorkLimit, CancellationToken.None,
-                    content: progress => new UploadContent(_buffer, progress));
+                    headers =>
+                    {
+                        if (!_overwrite)
+                        {
+                            headers.IfNoneMatch.Add(EntityTagHeaderValue.Any);
+                        }
+                    },
+                    progress => new UploadContent(_buffer, progress));
 
                 EnsureSuccess(response, _path);
             }
             finally
             {
                 await _buffer.DisposeAsync();
-                File.Delete(_tempFile);
             }
 
             GC.SuppressFinalize(this);

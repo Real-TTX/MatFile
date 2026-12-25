@@ -1,3 +1,5 @@
+using System.Diagnostics;
+using FluentFTP.Exceptions;
 using MatFile.Tests.Fixtures;
 using MatFile.Web.Data;
 using MatFile.Web.Storage;
@@ -198,6 +200,429 @@ public sealed class FtpStorageTests : IAsyncLifetime
         Assert.Equal(["/a.txt", "/a.txt "], _server.Entries.Keys.Order(StringComparer.Ordinal));
     }
 
+    [Fact]
+    public async Task A_name_that_begins_with_a_space_is_not_the_one_without_it()
+    {
+        _server.AddFile("/b.txt", Bytes(1));
+        _server.AddFile("/ b.txt", Bytes(22));
+        _server.AddFile("/  c ", Bytes(3));
+        var storage = Storage();
+
+        Assert.Equal(
+            [("  c ", 3), (" b.txt", 22), ("b.txt", 1)],
+            (await storage.ListAsync("")).Entries.Select(entry => (entry.Path, entry.Size)).OrderBy(entry => entry.Path, StringComparer.Ordinal));
+        Assert.Equal(1, (await storage.GetAsync("b.txt"))!.Size);
+        Assert.Equal(22, (await storage.GetAsync(" b.txt"))!.Size);
+
+        await storage.DeleteAsync(" b.txt");
+        Assert.Equal(["/  c ", "/b.txt"], Names());
+    }
+
+    [Theory]
+    [InlineData("Rabatt 50%.pdf")]
+    [InlineData("a..b;c.txt")]
+    [InlineData("Bericht..pdf")]
+    // Ein Schreibrichtungszeichen, wie es Handys in Namen setzen.
+    [InlineData("Foto\u202a1\u202c.jpg")]
+    public async Task A_name_that_looks_like_an_attack_is_a_name(string name)
+    {
+        var storage = Storage();
+
+        await WriteAsync(storage, name, Bytes(10));
+        Assert.Equal(Bytes(10), await ReadAsync(storage, name));
+        Assert.Equal(10, (await storage.GetAsync(name))!.Size);
+        await storage.RenameAsync(name, "neu " + name);
+        await storage.DeleteAsync("neu " + name);
+
+        Assert.Empty(_server.Entries);
+        Assert.Superset(new HashSet<string> { $"STOR /{name}", $"RETR /{name}", $"RNFR /{name}", $"DELE /neu {name}" }, _server.Lines.ToHashSet());
+    }
+
+    [Fact]
+    public async Task A_name_with_a_line_break_is_refused_and_not_tried_again_later()
+    {
+        var error = await Assert.ThrowsAsync<StorageException>(() => WriteAsync(Storage(), "a\r\nDELE b.txt", Bytes(1)));
+        Assert.Equal("invalid_name", error.Code);
+        Assert.Empty(_server.Lines);
+
+        // Was der Filter von FluentFTP trotzdem noch ablehnt, ist ebenso wenig eine Störung.
+        Assert.Equal("invalid_name", StorageFailure.CodeOf(new FtpSanitizeException("newlines", "/a", "SanitizeMultiline")));
+    }
+
+    // ---------------------------------------------------------------- Lesen bis zum Ende
+
+    [Theory]
+    // Der Server schließt ordentlich nach der Hälfte: einmal verrät es die Länge aus SIZE, einmal nur seine letzte Antwort.
+    [InlineData(true, 100_000, "451 Failure reading local file.")]
+    [InlineData(true, 100_000, null)]
+    [InlineData(false, 100_000, "426 Transfer aborted.")]
+    // Alles kam an, aber der Server sagt, dass es nicht alles war - etwa bei einer Datei, die gerade noch wächst.
+    [InlineData(true, int.MaxValue, "426 Transfer aborted.")]
+    public async Task A_file_the_server_breaks_off_is_no_whole_file(bool knowsSize, int limit, string? answer)
+    {
+        _server.AddFile("/Bild.tif", Bytes(200_000));
+        (_server.SendLimit, _server.SendAnswer) = (limit, answer);
+
+        if (!knowsSize)
+        {
+            _server.Features.Remove("SIZE");
+        }
+
+        var storage = Storage();
+        Assert.Equal("connection_failed", (await Assert.ThrowsAsync<StorageException>(() => ReadAsync(storage, "Bild.tif"))).Code);
+
+        // Auch ein ZIP liest so, und ab einer Stelle gilt dasselbe.
+        await using (var stream = await storage.OpenReadAsync("Bild.tif", 50_000))
+        {
+            Assert.Equal("connection_failed", Assert.Throws<StorageException>(() => stream.CopyTo(Stream.Null)).Code);
+            Assert.Throws<StorageException>(() => stream.CopyTo(Stream.Null));
+        }
+
+        // Die Verbindungen sind verbraucht; auf einer neuen kommt die Datei ganz an.
+        (_server.SendLimit, _server.SendAnswer) = (int.MaxValue, null);
+        Assert.Equal(Bytes(200_000), await ReadAsync(storage, "Bild.tif"));
+        Assert.Equal(3, _server.Commands.Count(command => command == "USER"));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_missing_last_word_matters_only_where_nothing_else_tells_the_length(bool knowsSize)
+    {
+        _server.AddFile("/Film.mp4", Bytes(200_000));
+        _server.HangsUpAfterSending = true;
+
+        if (!knowsSize)
+        {
+            _server.Features.Remove("SIZE");
+        }
+
+        var storage = Storage();
+
+        if (knowsSize)
+        {
+            Assert.Equal(Bytes(200_000), await ReadAsync(storage, "Film.mp4"));
+        }
+        else
+        {
+            Assert.Equal("connection_failed", (await Assert.ThrowsAsync<StorageException>(() => ReadAsync(storage, "Film.mp4"))).Code);
+        }
+
+        await storage.ListAsync("");
+        Assert.Equal(2, _server.Commands.Count(command => command == "USER"));
+    }
+
+    [Fact]
+    public async Task A_whole_file_leaves_its_connection_to_the_next()
+    {
+        _server.AddFile("/a.txt", Bytes(100_000));
+        _server.AddFile("/leer.txt", []);
+        var storage = Storage();
+
+        Assert.Equal(Bytes(100_000), await ReadAsync(storage, "a.txt"));
+        Assert.Empty(await ReadAsync(storage, "leer.txt"));
+
+        // Auch wer nach dem Ende noch einmal fragt, bekommt eine Antwort.
+        await using (var stream = await storage.OpenReadAsync("a.txt", 0))
+        {
+            await stream.CopyToAsync(Stream.Null);
+            await stream.CopyToAsync(Stream.Null);
+        }
+
+        // Ein Download liest nur bis zur angekündigten Länge und fragt danach nicht noch einmal.
+        await using (var stream = new StorageReadStream((start, token) => storage.OpenReadAsync("a.txt", start, token), 100_000))
+        {
+            await stream.CopyToAsync(Stream.Null);
+        }
+
+        await storage.ListAsync("");
+        Assert.Single(_server.Commands, "USER");
+    }
+
+    [Fact]
+    public async Task A_reader_that_stops_early_waits_for_nothing()
+    {
+        _server.AddFile("/Film.mp4", Bytes(100_000));
+        _server.SendAnswer = string.Empty;
+        var storage = Storage();
+        var time = Stopwatch.StartNew();
+
+        await using (var stream = await storage.OpenReadAsync("Film.mp4", 0))
+        {
+            Assert.Equal(1, await stream.ReadAsync(new byte[1]));
+        }
+
+        await storage.ListAsync("");
+        Assert.True(time.Elapsed < TimeSpan.FromSeconds(5), $"{time.Elapsed}");
+        Assert.Equal(2, _server.Commands.Count(command => command == "USER"));
+    }
+
+    // ---------------------------------------------------------------- Löschen
+
+    [Theory]
+    // Eine Liste nennt den Link, oder PWD nennt nach dem Betreten sein Ziel - oder beides.
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(false, false, "LIST")]
+    [InlineData(true, true)]
+    [InlineData(true, true, "MLSD")]
+    [InlineData(true, false, "LIST", "MLSD")]
+    public async Task Deleting_a_link_leaves_alone_what_it_points_to(bool knowsMlsd, bool namesFoldersAsEntered, params string[] listsThatFollowLinks)
+    {
+        if (knowsMlsd)
+        {
+            _server.Features.Add("MLST");
+        }
+
+        (_server.NamesFoldersAsEntered, _server.ListsThatFollowLinks) = (namesFoldersAsEntered, listsThatFollowLinks);
+        _server.AddFolder("/public_html");
+        _server.AddFile("/public_html/index.html", Bytes(10));
+        _server.AddLink("/www", "/public_html");
+        _server.AddFolder("/Alt");
+        _server.AddLink("/Alt/live", "/public_html");
+        var storage = Storage();
+
+        // Ohne das Recht dazu bleibt der Link stehen - und erst recht, was hinter ihm liegt.
+        _server.Script = line => line is "DELE /www" or "DELE /Alt/live" ? "550 Permission denied." : null;
+
+        foreach (var path in new[] { "www", "Alt" })
+        {
+            Assert.Equal("access_denied", StorageFailure.CodeOf(await Assert.ThrowsAnyAsync<Exception>(() => storage.DeleteAsync(path))));
+        }
+
+        Assert.Equal(["/Alt", "/Alt/live", "/public_html", "/public_html/index.html", "/www"], Names());
+
+        _server.Script = _ => null;
+        await storage.DeleteAsync("www");
+        await storage.DeleteAsync("Alt");
+
+        Assert.Equal(["/public_html", "/public_html/index.html"], Names());
+        Assert.DoesNotContain(_server.Lines, line => line.StartsWith("DELE /www/") || line.StartsWith("DELE /Alt/live/"));
+    }
+
+    [Fact]
+    public async Task A_folder_link_on_Windows_is_removed_without_what_it_points_to()
+    {
+        // Eine Junction steht dort als Ordner in der Liste, und PWD nennt den Pfad, mit dem sie betreten wurde.
+        _server.RemovesFolderLinksLikeFolders = _server.NamesFoldersAsEntered = true;
+        _server.ListsThatFollowLinks = ["LIST"];
+        _server.AddFolder("/public");
+        _server.AddFile("/public/index.html", Bytes(10));
+        _server.AddLink("/www", "/public");
+        _server.AddFolder("/Alt");
+        _server.AddFile("/Alt/a.txt", Bytes(1));
+        _server.AddLink("/Alt/live", "/public");
+        var storage = Storage();
+
+        await storage.DeleteAsync("www");
+        await storage.DeleteAsync("Alt");
+
+        Assert.Equal(["/public", "/public/index.html"], Names());
+        Assert.DoesNotContain(_server.Lines, line => line.Contains("/www/") || line.Contains("/live/"));
+    }
+
+    [Fact]
+    public async Task A_group_with_a_space_in_its_name_hides_neither_folders_nor_links()
+    {
+        _server.Features.Add("MLST");
+        (_server.Group, _server.NamesFoldersAsEntered, _server.ListsThatFollowLinks) = ("domain users", true, ["MLSD"]);
+        _server.AddFolder("/Alle Fotos");
+        _server.AddFile("/Alle Fotos/Meer.jpg", Bytes(1));
+        _server.AddFolder("/Alt");
+        _server.AddFolder("/Alt/Fotos");
+        _server.AddFile("/Alt/Fotos/Berg.jpg", Bytes(1));
+        _server.AddLink("/Alt/Alle Fotos", "/Alle Fotos");
+        var storage = Storage();
+
+        // MLSD nennt den Link einen Ordner, und löschen lässt er sich nicht: dann bleibt sein Ziel, wie es ist.
+        _server.Script = line => line == "DELE /Alt/Alle Fotos" ? "550 Permission denied." : null;
+        Assert.Equal("access_denied", StorageFailure.CodeOf(await Assert.ThrowsAnyAsync<Exception>(() => storage.DeleteAsync("Alt/Alle Fotos"))));
+        Assert.NotNull(_server.ContentOf("/Alle Fotos/Meer.jpg"));
+
+        // Der Ordner, dessen Name am Ende des Links steht, ist trotzdem einer.
+        await storage.DeleteAsync("Alt/Fotos");
+        Assert.Equal(["/Alle Fotos", "/Alle Fotos/Meer.jpg", "/Alt", "/Alt/Alle Fotos"], Names());
+
+        _server.Script = _ => null;
+        await storage.DeleteAsync("Alt");
+        Assert.Equal(["/Alle Fotos", "/Alle Fotos/Meer.jpg"], Names());
+    }
+
+    [Fact]
+    public async Task A_link_to_nowhere_is_deleted_even_if_only_one_list_shows_it()
+    {
+        _server.Features.Add("MLST");
+        _server.ListsThatFollowLinks = ["MLSD"];
+        _server.AddFolder("/Alt");
+        _server.AddLink("/Alt/tot", "/gibt es nicht");
+
+        await Storage().DeleteAsync("Alt");
+        Assert.Empty(_server.Entries);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    [InlineData(false, "SIZE", "MDTM", "MLST type*;size*;modify*;", "MLST")]
+    public async Task A_folder_is_deleted_with_everything_in_it(bool leavesQuotesAlone, params string[] features)
+    {
+        _server.LeavesQuotesAlone = leavesQuotesAlone;
+        _server.Features.Clear();
+        _server.Features.UnionWith(features);
+        string[] folders = ["/Alt", "/Alt/Fotos [2024]", "/Alt/Fotos [2024]/ mit Rand ", "/Alt/sagt \"ja\"", "/Alt/Monitor 24\" neu", "/Alt/.git"];
+        string[] files =
+        [
+            "/Alt/a.txt", "/Alt/a.txt ", "/Alt/50%;|.pdf", "/Alt/.htaccess", "/Alt/Fotos [2024]/ mit Rand /b..c", "/Alt/sagt \"ja\"/nein", "/Alt/Monitor 24\" neu/Rechnung.pdf",
+            "/Alt/.git/HEAD"
+        ];
+        Array.ForEach(folders, _server.AddFolder);
+        Array.ForEach(files, path => _server.AddFile(path, Bytes(1)));
+        _server.AddFile("/Alt und neu.txt", Bytes(1));
+        var storage = Storage();
+
+        await storage.DeleteAsync("Alt");
+        Assert.Equal(["/Alt und neu.txt"], Names());
+
+        // Die Verbindung steht in keinem Ordner, den es nicht mehr gibt.
+        Assert.Single((await storage.ListAsync("")).Entries);
+        Assert.Single(_server.Commands, "USER");
+    }
+
+    [Fact]
+    public async Task A_folder_is_deleted_on_a_server_without_options_for_its_lists()
+    {
+        _server.AddFolder("/Alt");
+        _server.AddFile("/Alt/a.txt", Bytes(1));
+        _server.Script = line => line == "LIST -a" ? "550 No such file: -a" : null;
+
+        await Storage().DeleteAsync("Alt");
+        Assert.Empty(_server.Entries);
+    }
+
+    [Fact]
+    public async Task What_is_not_there_cannot_be_deleted()
+    {
+        var storage = Storage();
+
+        foreach (var path in new[] { "nichts.txt", "kein Ordner/nichts.txt" })
+        {
+            Assert.Equal("not_found", (await Assert.ThrowsAsync<StorageException>(() => storage.DeleteAsync(path))).Code);
+            Assert.Equal("not_found", (await Assert.ThrowsAsync<StorageException>(() => storage.DeleteEmptyDirectoryAsync(path))).Code);
+        }
+
+        Assert.Equal("invalid_path", (await Assert.ThrowsAsync<StorageException>(() => storage.DeleteAsync("/"))).Code);
+        Assert.Equal("invalid_path", (await Assert.ThrowsAsync<StorageException>(() => storage.DeleteEmptyDirectoryAsync(""))).Code);
+    }
+
+    [Fact]
+    public async Task Only_an_empty_folder_is_deleted_as_an_empty_one()
+    {
+        _server.AddFolder("/leer");
+        _server.AddFolder("/fast leer");
+        _server.AddFile("/fast leer/.htaccess", Bytes(1));
+        _server.AddFolder("/fest");
+        var storage = Storage();
+
+        Assert.True(await storage.DeleteEmptyDirectoryAsync("leer"));
+
+        // ListAsync verschweigt Namen mit Punkt; stehen bleibt der Ordner trotzdem.
+        Assert.Empty((await storage.ListAsync("fast leer")).Entries);
+        Assert.False(await storage.DeleteEmptyDirectoryAsync("fast leer"));
+
+        _server.Answers["RMD"] = "550 Permission denied.";
+        Assert.Equal("access_denied", StorageFailure.CodeOf(await Assert.ThrowsAnyAsync<Exception>(() => storage.DeleteEmptyDirectoryAsync("fest"))));
+        Assert.Equal(["/fast leer", "/fast leer/.htaccess", "/fest"], Names());
+    }
+
+    // ---------------------------------------------------------------- Verschieben auf einen vergebenen Namen
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_folder_is_never_removed_to_make_room(bool overwrite)
+    {
+        _server.AddFolder("/neu");
+        _server.AddFolder("/neu/Projekt");
+        _server.AddFile("/neu/Datei", Bytes(1));
+        _server.AddFolder("/Projekt");
+        _server.AddFile("/Projekt/wichtig.txt", Bytes(1));
+        _server.AddLink("/Link", "/Projekt");
+        _server.AddFile("/Datei", Bytes(1));
+        var before = Names();
+        var storage = Storage();
+
+        // Auf einen Ordner, auf einen Link zu einem Ordner - und ein Ordner auf eine Datei.
+        foreach (var (from, to) in new[] { ("neu/Projekt", "Projekt"), ("neu/Datei", "Projekt"), ("neu/Projekt", "Link"), ("neu/Projekt", "Datei") })
+        {
+            Assert.Equal("conflict", (await Assert.ThrowsAsync<StorageException>(() => storage.MoveAsync(from, to, overwrite))).Code);
+        }
+
+        Assert.Equal(before, Names());
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_file_replaces_a_file(bool refusesTakenNames)
+    {
+        _server.RefusesTakenNames = refusesTakenNames;
+        _server.AddFile("/neu.txt", Bytes(20));
+        _server.AddFile("/alt.txt", Bytes(10));
+        var storage = Storage();
+
+        await Assert.ThrowsAsync<StorageException>(() => storage.MoveAsync("neu.txt", "alt.txt", overwrite: false));
+        Assert.Equal(Bytes(10), _server.ContentOf("/alt.txt"));
+
+        await storage.MoveAsync("neu.txt", "alt.txt", overwrite: true);
+        Assert.Equal(["/alt.txt"], Names());
+        Assert.Equal(Bytes(20), _server.ContentOf("/alt.txt"));
+
+        // Die alte Datei wird nie gelöscht, bevor die neue an ihrem Platz ist.
+        Assert.DoesNotContain("DELE /alt.txt", _server.Lines);
+    }
+
+    [Fact]
+    public async Task A_file_that_cannot_be_replaced_is_still_there()
+    {
+        _server.AddFile("/neu.txt", Bytes(20));
+        _server.AddFile("/alt.txt", Bytes(10));
+        var refusals = 2;
+        _server.Script = line => line == "RNTO /alt.txt" && refusals-- > 0 ? "553 Not allowed." : null;
+
+        var error = await Assert.ThrowsAnyAsync<Exception>(() => Storage().MoveAsync("neu.txt", "alt.txt", overwrite: true));
+        Assert.Equal("access_denied", StorageFailure.CodeOf(error));
+        Assert.Equal((10, 20), (_server.ContentOf("/alt.txt")!.Length, _server.ContentOf("/neu.txt")!.Length));
+        Assert.Equal(["/alt.txt", "/neu.txt"], Names());
+    }
+
+    [Fact]
+    public async Task A_file_that_was_replaced_although_the_server_says_no_stays_replaced()
+    {
+        _server.AddFile("/neu.txt", Bytes(20));
+        _server.AddFile("/alt.txt", Bytes(10));
+        var tries = 0;
+        _server.Script = line =>
+        {
+            if (line != "RNTO /alt.txt")
+            {
+                return null;
+            }
+
+            if (++tries == 2 && _server.Entries.TryRemove("/neu.txt", out var file))
+            {
+                _server.Entries["/alt.txt"] = file;
+            }
+
+            return "451 Local error.";
+        };
+
+        await Storage().MoveAsync("neu.txt", "alt.txt", overwrite: true);
+        Assert.Equal(["/alt.txt"], Names());
+        Assert.Equal(20, _server.ContentOf("/alt.txt")!.Length);
+    }
+
+    private IEnumerable<string> Names() => _server.Entries.Keys.Order(StringComparer.Ordinal).ToList();
+
     private FtpStorageProvider Storage(TimeSpan? confirmLimit = null, bool pooled = true) => new(
         new StorageRoot { Name = "ftp", StorageType = StorageType.Ftp, BasePath = string.Empty },
         new ConnectionSettings { Host = "127.0.0.1", Port = _server.Port, Username = "nas", Passive = true },
@@ -211,6 +636,14 @@ public sealed class FtpStorageTests : IAsyncLifetime
     {
         await using var stream = await storage.OpenWriteAsync(path, overwrite);
         await stream.WriteAsync(content);
+    }
+
+    private static async Task<byte[]> ReadAsync(IStorageProvider storage, string path)
+    {
+        await using var stream = await storage.OpenReadAsync(path);
+        var content = new MemoryStream();
+        await stream.CopyToAsync(content);
+        return content.ToArray();
     }
 
     private static byte[] Bytes(int count) => Enumerable.Range(0, count).Select(n => (byte)(n * 7 / 5)).ToArray();
