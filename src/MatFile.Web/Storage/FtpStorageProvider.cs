@@ -1,3 +1,4 @@
+using System.Net.Sockets;
 using System.Text.RegularExpressions;
 using FluentFTP;
 using FluentFTP.Exceptions;
@@ -769,7 +770,7 @@ public sealed class FtpStorageProvider : IStorageProvider, IPermissionStorage
         public override int Read(byte[] buffer, int offset, int count) => ReadAsync(buffer, offset, count, CancellationToken.None).GetAwaiter().GetResult();
         public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
         public override void SetLength(long value) => throw new NotSupportedException();
-        public override void Write(byte[] buffer, int offset, int count) => _inner.Write(buffer, offset, count);
+        public override void Write(byte[] buffer, int offset, int count) => WriteAsync(buffer, offset, count, CancellationToken.None).GetAwaiter().GetResult();
 
         public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
             => ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
@@ -787,10 +788,21 @@ public sealed class FtpStorageProvider : IStorageProvider, IPermissionStorage
         }
 
         public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
-            => _inner.WriteAsync(buffer, offset, count, cancellationToken);
+            => WriteAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
 
-        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
-            => _inner.WriteAsync(buffer, cancellationToken);
+        public override async ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            try
+            {
+                await _inner.WriteAsync(buffer, cancellationToken);
+            }
+            catch (Exception exception) when (exception is IOException or SocketException && !cancellationToken.IsCancellationRequested)
+            {
+                // Der Server hat mittendrin aufgelegt. Warum, sagt seine letzte Antwort - eine volle Platte ist keine Störung.
+                await CloseAsync(TimeSpan.FromMilliseconds(_lease.Client.Config.ReadTimeout));
+                throw;
+            }
+        }
 
         public override async ValueTask DisposeAsync()
         {
@@ -808,7 +820,8 @@ public sealed class FtpStorageProvider : IStorageProvider, IPermissionStorage
             base.Dispose(disposing);
         }
 
-        private async Task CloseAsync()
+        /// <param name="confirmLimit">Weniger Geduld als sonst, wenn die Antwort schon da sein müsste.</param>
+        private async Task CloseAsync(TimeSpan? confirmLimit = null)
         {
             // Ein ZIP schließt seinen Strom selbst, danach noch einmal der, der ihn geöffnet hat.
             if (_closed)
@@ -824,7 +837,7 @@ public sealed class FtpStorageProvider : IStorageProvider, IPermissionStorage
 
                 if (_confirmLimit is { } limit)
                 {
-                    await ConfirmAsync(limit);
+                    await ConfirmAsync(confirmLimit ?? limit);
                 }
                 else if (_end is null ? !IsComplete : !_end.IsCompletedSuccessfully)
                 {

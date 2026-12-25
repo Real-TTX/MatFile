@@ -59,6 +59,30 @@ public sealed class FtpStorageTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task A_write_the_server_gives_up_on_says_why_at_once()
+    {
+        (_server.StoreAnswer, _server.StoreLimit, _server.StoreBreaksOff) = ("451 Failure writing to local file.", 100_000, true);
+        var storage = Storage();
+        var stream = await storage.OpenWriteAsync("voll.bin", overwrite: false);
+
+        // Bis hier ankommt, dass der Server aufgelegt hat, nimmt das Netzwerk noch einiges an.
+        var error = await Assert.ThrowsAnyAsync<Exception>(async () =>
+        {
+            while (true)
+            {
+                await stream.WriteAsync(Bytes(1_000_000));
+            }
+        });
+
+        Assert.Equal("space_full", StorageFailure.CodeOf(error));
+        await stream.DisposeAsync();
+
+        (_server.StoreAnswer, _server.StoreLimit) = (null, int.MaxValue);
+        await WriteAsync(storage, "passt.bin", Bytes(1000));
+        Assert.Single(_server.Commands, "USER");
+    }
+
+    [Fact]
     public async Task A_store_nobody_confirms_does_not_count_as_done()
     {
         _server.StoreAnswer = string.Empty;
