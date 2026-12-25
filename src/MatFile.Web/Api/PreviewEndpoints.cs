@@ -139,6 +139,7 @@ public static class PreviewEndpoints
             SaveTextRequest request,
             StorageRootService roots,
             FileOperationService operations,
+            FileWriter writer,
             ClaimsPrincipal user,
             CancellationToken cancellationToken) =>
         {
@@ -203,20 +204,10 @@ public static class PreviewEndpoints
                     bytes = [.. Encoding.UTF8.Preamble, .. bytes];
                 }
 
-                await using (var target = await access.Provider.OpenWriteAsync(request.Path, overwrite: true, cancellationToken))
-                {
-                    await target.WriteAsync(bytes, cancellationToken);
-                }
-
+                var saved = await writer.ReplaceAsync(access.Provider, access.Root, PathGuard.Normalize(request.Path), new MemoryStream(bytes));
                 await operations.LogEditAsync(userId, request.RootId, request.Path);
 
-                var saved = await access.Provider.GetAsync(request.Path, cancellationToken);
-
-                return Results.Ok(new
-                {
-                    size = saved?.Size ?? bytes.Length,
-                    modified = saved?.ModifiedDate ?? DateTime.UtcNow
-                });
+                return Results.Ok(new { size = saved.Size, modified = saved.ModifiedDate });
             }
             catch (StorageException exception)
             {

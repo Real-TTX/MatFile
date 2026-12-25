@@ -1,5 +1,6 @@
 using System.Buffers;
 using System.Text.Json;
+using MatFile.Web.Data;
 using MatFile.Web.Storage;
 
 namespace MatFile.Web.Services;
@@ -45,6 +46,7 @@ public sealed class UploadService
     private readonly StorageRootService _roots;
     private readonly MatFileConfigStore _config;
     private readonly UploadLocks _locks;
+    private readonly FileWriter _writer;
     private readonly FolderLists _lists;
     private readonly ILogger<UploadService> _logger;
 
@@ -53,6 +55,7 @@ public sealed class UploadService
         StorageRootService roots,
         MatFileConfigStore config,
         UploadLocks locks,
+        FileWriter writer,
         FolderLists lists,
         ILogger<UploadService> logger)
     {
@@ -60,6 +63,7 @@ public sealed class UploadService
         _roots = roots;
         _config = config;
         _locks = locks;
+        _writer = writer;
         _lists = lists;
         _logger = logger;
         Directory.CreateDirectory(UploadDirectory);
@@ -97,9 +101,9 @@ public sealed class UploadService
     }
 
     /// <summary>Recht, Name und Größe vor dem ersten Byte - sonst liegt erst alles im Zwischenspeicher, bevor es scheitert.</summary>
-    private async Task<IStorageProvider> CheckAsync(UploadSession session)
+    private async Task<(StorageRoot Root, IStorageProvider Provider)> CheckAsync(UploadSession session)
     {
-        var provider = await OpenAsync(session.UserId, session.RootId);
+        var opened = await OpenAsync(session);
 
         if (!PathGuard.IsValidName(session.Name))
         {
@@ -113,20 +117,21 @@ public sealed class UploadService
 
         var targetPath = PathGuard.Combine(session.Path, session.Name);
 
-        if (!session.Overwrite && !session.KeepBoth && await provider.GetAsync(targetPath) is not null)
+        if (!session.Overwrite && !session.KeepBoth && await opened.Provider.GetAsync(targetPath) is not null)
         {
             throw StorageException.Conflict(targetPath);
         }
 
-        return provider;
+        return opened;
     }
 
-    private async Task<IStorageProvider> OpenAsync(long userId, long rootId)
+    /// <summary>Für einen neuen Namen genügt das Recht hochzuladen; eine vorhandene Datei zu ersetzen ändert sie, wie im Editor.</summary>
+    private async Task<(StorageRoot Root, IStorageProvider Provider)> OpenAsync(UploadSession session)
     {
-        var opened = await _roots.OpenAsync(userId, rootId)
-                     ?? throw new StorageException("root_not_found", "Storage location not found.");
+        var (root, provider, rights) = await _roots.OpenAsync(session.UserId, session.RootId)
+                                       ?? throw new StorageException("root_not_found", "Storage location not found.");
 
-        return opened.Permissions.CanUpload ? opened.Provider : throw StorageException.AccessDenied();
+        return rights.CanUpload && (rights.CanWrite || !session.Overwrite) ? (root, provider) : throw StorageException.AccessDenied();
     }
 
     // ---------------------------------------------------------------- Teilstücke
@@ -165,7 +170,7 @@ public sealed class UploadService
     {
         using var held = await _locks.EnterAsync(LockOf(uploadId), cancellationToken);
         var session = await LoadAsync(uploadId, userId, forApp: true);
-        await OpenAsync(userId, session.RootId);
+        await OpenAsync(session);
 
         if (session.StoredPath is null)
         {
@@ -189,7 +194,7 @@ public sealed class UploadService
     public async Task<UploadSession> FindAsync(Guid uploadId, long userId)
     {
         var session = await LoadAsync(uploadId, userId, forApp: true);
-        await OpenAsync(userId, session.RootId);
+        await OpenAsync(session);
         return session;
     }
 
@@ -235,14 +240,15 @@ public sealed class UploadService
     // ---------------------------------------------------------------- Abschließen
 
     /// <summary>
-    /// Schreibt die Datei in ihren Ordner. Eine App muss vorher alles geschickt haben und darf nach einer verlorenen Antwort noch einmal
+    /// Schreibt die Datei in ihren Ordner. Ist es so weit, bricht nichts mehr ab: ein geschlossener Tab oder ein ungeduldiger Proxy soll nicht
+    /// kosten, was schon ganz da ist. Eine App muss vorher alles geschickt haben und darf nach einer verlorenen Antwort noch einmal
     /// fragen: sie bekommt dieselbe Datei.
     /// </summary>
     public async Task<StorageEntry> FinishAsync(Guid uploadId, long userId, CancellationToken cancellationToken, bool forApp = false)
     {
         using var held = await _locks.EnterAsync(LockOf(uploadId), cancellationToken);
         var session = await LoadAsync(uploadId, userId, forApp);
-        var provider = await OpenAsync(userId, session.RootId);
+        var (root, provider) = await OpenAsync(session);
 
         if (session.StoredPath is { } path)
         {
@@ -254,7 +260,7 @@ public sealed class UploadService
             throw new StorageException("upload_incomplete", "Bytes are missing.");
         }
 
-        var entry = await StoreAsync(provider, session, forApp ? CancellationToken.None : cancellationToken);
+        var entry = await StoreAsync(provider, root, session);
 
         if (forApp)
         {
@@ -282,7 +288,7 @@ public sealed class UploadService
         }
 
         var session = new UploadSession(Guid.NewGuid(), userId, rootId, PathGuard.Normalize(path), name, length ?? 0, false) { ForApp = true, KeepBoth = keepBoth };
-        var provider = await CheckAsync(session);
+        var (root, provider) = await CheckAsync(session);
         using var held = await _locks.EnterAsync(LockOf(session.Id), cancellationToken);
 
         try
@@ -301,7 +307,7 @@ public sealed class UploadService
                 throw new StorageException("body_incomplete", "The body does not have the announced length.");
             }
 
-            return await StoreAsync(provider, session, CancellationToken.None);
+            return await StoreAsync(provider, root, session);
         }
         finally
         {
@@ -313,7 +319,7 @@ public sealed class UploadService
     /// Bringt den fertigen Teil an seinen Platz. Kommt von hier ein Eintrag, liegt dort alles - erst dann darf der Teil weg, er ist bis dahin
     /// die einzige ganze Kopie.
     /// </summary>
-    private async Task<StorageEntry> StoreAsync(IStorageProvider provider, UploadSession session, CancellationToken cancellationToken)
+    private async Task<StorageEntry> StoreAsync(IStorageProvider provider, StorageRoot root, UploadSession session)
     {
         var targetPath = PathGuard.Combine(session.Path, session.Name);
 
@@ -321,13 +327,13 @@ public sealed class UploadService
         {
             if (session.Overwrite)
             {
-                await CopyAsync(session.Id, provider, targetPath, overwrite: true, cancellationToken);
-                return await RequireArrivedAsync(provider, session, targetPath, cancellationToken);
+                await using var part = OpenPart(session.Id);
+                return await _writer.ReplaceAsync(provider, root, targetPath, part);
             }
 
-            return _locks.RefusesRename(session.RootId)
-                ? await NameAsync(provider, null, targetPath, session, cancellationToken)
-                : await StoreHiddenAsync(provider, session, targetPath, cancellationToken);
+            return _locks.RefusesRename(root)
+                ? await NameAsync(provider, root, null, targetPath, session)
+                : await StoreHiddenAsync(provider, root, session, targetPath);
         }
         finally
         {
@@ -336,16 +342,15 @@ public sealed class UploadService
     }
 
     /// <summary>Erst unter einem versteckten Namen: im Ordner erscheint die Datei fertig, und was nach einem Fehler weg muss, gehört sicher uns.</summary>
-    private async Task<StorageEntry> StoreHiddenAsync(
-        IStorageProvider provider, UploadSession session, string targetPath, CancellationToken cancellationToken)
+    private async Task<StorageEntry> StoreHiddenAsync(IStorageProvider provider, StorageRoot root, UploadSession session, string targetPath)
     {
-        var hiddenPath = PathGuard.Combine(session.Path, $".{session.Id:N}.matfile-part");
+        var hiddenPath = PathGuard.Combine(session.Path, FileWriter.HiddenName(session.Id));
 
         // Beim letzten Versuch blieb offen, ob die Datei ihren Namen noch bekommen hat.
         if (session.MovingTo is { } before
-            && await provider.GetAsync(hiddenPath, cancellationToken) is null
-            && await provider.GetAsync(before, cancellationToken) is { } there
-            && IsWhole(session, there))
+            && await provider.GetAsync(hiddenPath) is null
+            && await provider.GetAsync(before) is { } there
+            && await FileWriter.IsWholeAsync(provider, there, ReceivedOf(session.Id)))
         {
             return there;
         }
@@ -353,13 +358,13 @@ public sealed class UploadService
         try
         {
             // Der Name gehört diesem Upload allein: was dort liegt, ist der Rest eines abgebrochenen Versuchs.
-            await CopyAsync(session.Id, provider, hiddenPath, overwrite: true, cancellationToken);
-            await CheckArrivedAsync(provider, session, hiddenPath, cancellationToken);
-            return await NameAsync(provider, hiddenPath, targetPath, session, cancellationToken);
+            await CopyAsync(session.Id, provider, hiddenPath, overwrite: true);
+            await FileWriter.CheckArrivedAsync(provider, hiddenPath, ReceivedOf(session.Id));
+            return await NameAsync(provider, root, hiddenPath, targetPath, session);
         }
         catch
         {
-            if (await RemoveQuietlyAsync(provider, hiddenPath))
+            if (await _writer.RemoveAsync(provider, hiddenPath) == FileWriter.Removal.Done)
             {
                 await NoteMoveAsync(session, null);
             }
@@ -368,59 +373,66 @@ public sealed class UploadService
         }
     }
 
-    private async Task CopyAsync(Guid uploadId, IStorageProvider provider, string path, bool overwrite, CancellationToken cancellationToken)
+    private async Task CopyAsync(Guid uploadId, IStorageProvider provider, string path, bool overwrite)
     {
-        await using var input = new FileStream(PartFile(uploadId), FileMode.Open, FileAccess.Read, FileShare.Read,
-            bufferSize: 64 * 1024, useAsync: true);
-        await using var output = await provider.OpenWriteAsync(path, overwrite, cancellationToken);
-        await input.CopyToAsync(output, cancellationToken);
+        await using var part = OpenPart(uploadId);
+        await _writer.CopyAsync(provider, path, overwrite, part, part.Length, CancellationToken.None);
     }
+
+    private FileStream OpenPart(Guid uploadId) => new(PartFile(uploadId), FileMode.Open, FileAccess.Read, FileShare.Read,
+        bufferSize: 64 * 1024, useAsync: true);
 
     /// <summary>
     /// Gibt der Datei ihren Namen. Wer dabei zu spät kommt, bekommt den nächsten freien oder einen Konflikt - nie die Datei eines anderen.
     /// Ohne <paramref name="hiddenPath"/> wird sie gleich unter diesem Namen geschrieben.
     /// </summary>
     private async Task<StorageEntry> NameAsync(
-        IStorageProvider provider, string? hiddenPath, string targetPath, UploadSession session, CancellationToken cancellationToken)
+        IStorageProvider provider, StorageRoot root, string? hiddenPath, string targetPath, UploadSession session)
     {
-        using var held = await _locks.EnterAsync($"names:{session.RootId}:{session.Path}", cancellationToken);
+        using var held = await _locks.EnterAsync($"names:{session.RootId}:{session.Path}", CancellationToken.None);
 
         for (var attempt = 1; ; attempt++)
         {
-            var path = session.KeepBoth ? await FileOperationService.UniquePathAsync(provider, targetPath, cancellationToken) : targetPath;
+            var path = session.KeepBoth ? await FileOperationService.UniquePathAsync(provider, targetPath, CancellationToken.None) : targetPath;
 
-            if (!session.KeepBoth && await provider.GetAsync(path, cancellationToken) is not null)
+            if (!session.KeepBoth && await provider.GetAsync(path) is not null)
             {
                 throw StorageException.Conflict(path);
             }
 
             if (hiddenPath is null)
             {
-                return await StoreDirectlyAsync(provider, session, path, cancellationToken);
+                return await StoreDirectlyAsync(provider, session, path);
             }
 
             await NoteMoveAsync(session, path);
 
             try
             {
-                await provider.MoveAsync(hiddenPath, path, overwrite: false, cancellationToken);
+                await provider.MoveAsync(hiddenPath, path, overwrite: false);
             }
-            catch (Exception exception) when (!cancellationToken.IsCancellationRequested)
+            catch (Exception exception)
             {
-                var there = await provider.GetAsync(path, cancellationToken);
+                var there = await provider.GetAsync(path);
 
                 if (there is null)
                 {
                     _logger.LogWarning(exception, "Speicherort {RootId} benennt nicht um; die Datei wird gleich unter ihrem Namen geschrieben", session.RootId);
-                    await RemoveQuietlyAsync(provider, hiddenPath);
+                    var removal = await _writer.RemoveAsync(provider, hiddenPath);
                     await NoteMoveAsync(session, null);
-                    var entry = await StoreDirectlyAsync(provider, session, path, cancellationToken);
-                    _locks.RenameRefused(session.RootId);
+                    var entry = await StoreDirectlyAsync(provider, session, path);
+
+                    // Eine Störung ist beim nächsten Mal vorbei.
+                    if (FileWriter.IsRefusal(exception))
+                    {
+                        _locks.RenameRefused(root, forGood: removal == FileWriter.Removal.Failed);
+                    }
+
                     return entry;
                 }
 
                 // Umbenannt, nur die Antwort ging verloren.
-                if (IsWhole(session, there) && await provider.GetAsync(hiddenPath, cancellationToken) is null)
+                if (await FileWriter.IsWholeAsync(provider, there, ReceivedOf(session.Id)) && await provider.GetAsync(hiddenPath) is null)
                 {
                     return there;
                 }
@@ -434,99 +446,33 @@ public sealed class UploadService
                 continue;
             }
 
-            return await RequireArrivedAsync(provider, session, path, cancellationToken);
+            return await FileWriter.RequireArrivedAsync(provider, path, ReceivedOf(session.Id));
         }
     }
-
-    /// <summary>Für Gegenstellen, die Dateien annehmen, aber nicht umbenennen. Bricht es ab, bleibt auch hier keine halbe Datei.</summary>
-    private async Task<StorageEntry> StoreDirectlyAsync(
-        IStorageProvider provider, UploadSession session, string path, CancellationToken cancellationToken)
-    {
-        try
-        {
-            await CopyAsync(session.Id, provider, path, overwrite: false, cancellationToken);
-            return await RequireArrivedAsync(provider, session, path, cancellationToken);
-        }
-        catch (Exception exception) when (exception is not StorageException { Code: "conflict" })
-        {
-            await RemoveQuietlyAsync(provider, path);
-            throw;
-        }
-    }
-
-    // ---------------------------------------------------------------- Ist alles angekommen?
-
-    private async Task<StorageEntry> RequireArrivedAsync(
-        IStorageProvider provider, UploadSession session, string path, CancellationToken cancellationToken)
-        => await CheckArrivedAsync(provider, session, path, cancellationToken)
-           ?? throw new StorageException("remote_error", "The stored file is not there.");
 
     /// <summary>
-    /// Nicht jede Gegenstelle sagt, dass sie nur einen Teil behalten hat (voller Datenträger). Null, wenn sie den Eintrag nicht zeigt, wie
-    /// mancher FTP-Server Namen mit einem Punkt davor.
+    /// Für Gegenstellen, die Dateien annehmen, aber nicht umbenennen. Weg kommt danach nur, was weniger ist als der Teil: das hat dieser Versuch
+    /// hinterlassen. Alles andere kann inzwischen jemand anderem gehören.
     /// </summary>
-    private async Task<StorageEntry?> CheckArrivedAsync(
-        IStorageProvider provider, UploadSession session, string path, CancellationToken cancellationToken)
+    private async Task<StorageEntry> StoreDirectlyAsync(IStorageProvider provider, UploadSession session, string path)
     {
-        var entry = await provider.GetAsync(path, cancellationToken);
-
-        if (entry is null || (IsWhole(session, entry) && !await IsEmptyAsync(provider, session, entry, cancellationToken)))
-        {
-            return entry;
-        }
-
-        throw entry.Size < ReceivedOf(session.Id)
-            ? StorageException.SpaceFull()
-            : new StorageException("remote_error", "The stored file has another size.");
-    }
-
-    /// <summary>So groß wie der Teil - oder ohne Größe: die nennt nicht jeder FTP-Server.</summary>
-    private bool IsWhole(UploadSession session, StorageEntry entry)
-        => !entry.IsDirectory && (entry.Size == 0 || entry.Size == ReceivedOf(session.Id));
-
-    /// <summary>Null Bytes heißt zweierlei: nichts angekommen, oder keine Angabe. Das erste Byte sagt, was davon stimmt.</summary>
-    private async Task<bool> IsEmptyAsync(
-        IStorageProvider provider, UploadSession session, StorageEntry entry, CancellationToken cancellationToken)
-    {
-        if (entry.Size > 0 || ReceivedOf(session.Id) == 0)
-        {
-            return false;
-        }
+        await CopyAsync(session.Id, provider, path, overwrite: false);
+        var size = ReceivedOf(session.Id);
 
         try
         {
-            await using var stream = await provider.OpenReadAsync(entry.Path, cancellationToken: cancellationToken);
-            return await stream.ReadAsync(new byte[1], cancellationToken) == 0;
+            return await FileWriter.RequireArrivedAsync(provider, path, size);
         }
-        catch (Exception exception) when (StorageFailure.CodeOf(exception) is not null)
+        catch
         {
-            // Wer nur abgeben darf, kann nicht nachsehen.
-            return false;
+            await _writer.RemoveRestAsync(provider, path, size, isComplete: true);
+            throw;
         }
     }
 
     /// <summary>Nur für Uploads, nach denen noch einmal gefragt werden kann.</summary>
     private Task NoteMoveAsync(UploadSession session, string? path)
         => File.Exists(MetaFile(session.Id)) ? SaveAsync(session with { MovingTo = path }) : Task.CompletedTask;
-
-    /// <summary>Liefert, ob die Datei noch da war.</summary>
-    private async Task<bool> RemoveQuietlyAsync(IStorageProvider provider, string path)
-    {
-        try
-        {
-            await provider.DeleteAsync(path);
-            return true;
-        }
-        catch (StorageException exception) when (exception.Code == "not_found")
-        {
-            return false;
-        }
-        catch (Exception exception)
-        {
-            _logger.LogWarning(exception, "Der Rest eines Uploads konnte nicht entfernt werden: {Path}", path);
-            return false;
-        }
-    }
 
     // ---------------------------------------------------------------- Aufgeben und Aufräumen
 
