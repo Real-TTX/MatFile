@@ -57,38 +57,38 @@ public sealed class SftpStorageProvider : IStorageProvider, IPermissionStorage, 
     }
 
     /// <summary>
-    /// Führt einen Aufruf mit einer geliehenen Verbindung aus. Nach einer Zeitüberschreitung gilt sie als kaputt: sie zählt
-    /// weiter als verbunden, und der nächste Aufruf wartete auf ihr genauso lange.
+    /// Jeder Aufruf auf einer geliehenen Verbindung geht hier durch. Nach einer Zeitüberschreitung gilt sie als kaputt: sie zählt weiter als
+    /// verbunden, und der nächste Aufruf wartete auf ihr genauso lange. Ist sie abgerissen, nennt SSH.NET das je nach Aufruf anders.
     /// </summary>
-    private T Use<T>(Func<SftpClient, T> work)
+    private static T Guarded<T>(ConnectionPool<SftpClient>.Lease lease, Func<T> work)
     {
-        using var lease = Connect();
-
         try
         {
-            return work(lease.Client);
+            return work();
         }
-        catch (SshOperationTimeoutException exception)
+        catch (Exception exception) when (
+            exception is SshOperationTimeoutException or StorageException { Code: "connection_failed" }
+            || (exception is not StorageException && !lease.Client.IsConnected))
         {
             lease.Broken = true;
             throw new StorageException("connection_failed", exception.Message);
         }
     }
 
+    private T Use<T>(Func<SftpClient, T> work)
+    {
+        using var lease = Connect();
+        return Guarded(lease, () => work(lease.Client));
+    }
+
     /// <summary>Wie <see cref="Use{T}"/>, nur behält der Strom die Verbindung, bis er geschlossen wird.</summary>
-    private Stream Open(Func<SftpClient, Stream> open)
+    private Stream Open(Func<SftpClient, Stream> open, CancellationToken cancellationToken)
     {
         var lease = Connect();
 
         try
         {
-            return new ClientStream(lease, open(lease.Client));
-        }
-        catch (SshOperationTimeoutException exception)
-        {
-            lease.Broken = true;
-            lease.Dispose();
-            throw new StorageException("connection_failed", exception.Message);
+            return new ClientStream(lease, Guarded(lease, () => open(lease.Client)), cancellationToken);
         }
         catch
         {
@@ -189,7 +189,7 @@ public sealed class SftpStorageProvider : IStorageProvider, IPermissionStorage, 
         var normalized = PathGuard.Normalize(relativePath);
         var remote = Resolve(normalized);
 
-        return Open(client => client.Exists(remote) ? client.OpenRead(remote) : throw StorageException.NotFound(normalized))
+        return Open(client => client.Exists(remote) ? client.OpenRead(remote) : throw StorageException.NotFound(normalized), cancellationToken)
             .StartAtAsync(start, cancellationToken);
     }
 
@@ -206,8 +206,22 @@ public sealed class SftpStorageProvider : IStorageProvider, IPermissionStorage, 
             }
 
             EnsureParent(client, normalized);
-            return client.Create(remote);
-        }));
+
+            if (overwrite)
+            {
+                return client.Create(remote);
+            }
+
+            try
+            {
+                return client.Open(remote, FileMode.CreateNew, FileAccess.Write);
+            }
+            catch (SftpException) when (client.Exists(remote))
+            {
+                // Seit dem Nachsehen hat jemand den Namen genommen.
+                throw StorageException.Conflict(normalized);
+            }
+        }, cancellationToken));
     }
 
     public Task<StorageEntry> CreateDirectoryAsync(string relativePath, CancellationToken cancellationToken = default)
@@ -260,24 +274,163 @@ public sealed class SftpStorageProvider : IStorageProvider, IPermissionStorage, 
         var entry = Find(client, sourcePath) ?? throw StorageException.NotFound(sourcePath);
         var target = Resolve(targetPath);
 
-        if (client.Exists(target))
+        if (!client.Exists(target))
         {
-            if (!overwrite)
-            {
-                throw StorageException.Conflict(targetPath);
-            }
-
-            Remove(client, targetPath);
+            EnsureParent(client, targetPath);
+            entry.MoveTo(target);
+            return entry;
         }
 
-        EnsureParent(client, targetPath);
-        entry.MoveTo(target);
+        var old = client.Get(target);
+
+        if (IsSameEntry(client, sourcePath, targetPath))
+        {
+            RenameCase(client, entry, old, targetPath);
+            return entry;
+        }
+
+        if (!overwrite || old.IsDirectory)
+        {
+            throw StorageException.Conflict(targetPath);
+        }
+
+        // Wohin ein Link führt, sonst der Eintrag selbst.
+        var source = Resolve(sourcePath);
+        var real = client.Exists(source) ? client.Get(source) : entry;
+
+        if (real.IsDirectory)
+        {
+            throw StorageException.Conflict(targetPath);
+        }
+
+        // Dieselbe Datei auf einem anderen Weg: sie steht schon dort.
+        if (real.FullName != old.FullName && (IsLink(entry, real) || !TryPosixRename(client, entry, old.FullName)))
+        {
+            Replace(entry, old);
+        }
 
         return entry;
     }
 
+    private static bool IsLink(ISftpFile entry, ISftpFile real) => entry.IsSymbolicLink || real.FullName != entry.FullName;
+
+    /// <summary>Nur anders geschrieben ("foto.jpg", "Foto.jpg"), und im Ordner steht keiner, der schon genau so heißt: das ist der Eintrag selbst.</summary>
+    private bool IsSameEntry(SftpClient client, string sourcePath, string targetPath)
+        => sourcePath != targetPath
+           && string.Equals(sourcePath, targetPath, StringComparison.OrdinalIgnoreCase)
+           && !client.ListDirectory(Resolve(PathGuard.GetParent(targetPath))).Any(file => file.Name == NameOf(targetPath));
+
+    /// <summary>Ändert nur die Schreibweise. OpenSSH nimmt das bloß als posix-rename an: sonst steht ihm der Eintrag selbst im Weg.</summary>
+    private static void RenameCase(SftpClient client, ISftpFile entry, ISftpFile itself, string targetPath)
+    {
+        try
+        {
+            // Ein Server, der auch den neuen Namen in der alten Schreibweise auflöst, machte daraus einen Tausch mit sich selbst.
+            if (entry.IsSymbolicLink || itself.FullName == entry.FullName || !TryPosixRename(client, entry, itself.FullName))
+            {
+                entry.MoveTo($"{entry.FullName[..^entry.Name.Length]}{NameOf(targetPath)}");
+            }
+        }
+        catch (SftpException exception) when (exception is not SftpPermissionDeniedException)
+        {
+            throw StorageException.Conflict(targetPath);
+        }
+    }
+
+    /// <summary>
+    /// Umbenennen, das eine Datei am Ziel in einem Zug ersetzt. Das kann nicht jeder Server, und nicht mit einem Link als Quelle: SSH.NET folgt
+    /// ihm und benennte um, worauf er zeigt.
+    /// </summary>
+    private static bool TryPosixRename(SftpClient client, ISftpFile entry, string target)
+    {
+        try
+        {
+            client.RenameFile(entry.FullName, target, isPosix: true);
+            return true;
+        }
+        catch (NotSupportedException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>Ersetzt eine Datei ohne posix-rename: die alte tritt zur Seite, bis die neue an ihrem Platz ist, und kommt sonst zurück.</summary>
+    private void Replace(ISftpFile entry, ISftpFile old)
+    {
+        var place = old.FullName;
+        var aside = $"{place[..^old.Name.Length]}.{Guid.NewGuid():N}.matfile-old";
+
+        try
+        {
+            old.MoveTo(aside);
+            entry.MoveTo(place);
+        }
+        catch (Exception exception)
+        {
+            try
+            {
+                PutBack(aside, place);
+            }
+            catch (Exception)
+            {
+                throw new StorageException("connection_failed", $"{exception.Message} The replaced file may still be there as {aside}.");
+            }
+
+            throw;
+        }
+
+        old.Delete();
+    }
+
+    /// <summary>Über eine andere Verbindung: an der ersten kann es gelegen haben. Ging nur die Antwort verloren, liegt am Ziel schon die neue Datei.</summary>
+    private void PutBack(string aside, string place) => Use(client =>
+    {
+        if (client.Exists(aside) && !client.Exists(place))
+        {
+            client.RenameFile(aside, place);
+        }
+
+        return true;
+    });
+
     public Task<bool> DeleteEmptyDirectoryAsync(string relativePath, CancellationToken cancellationToken = default)
-        => throw new NotImplementedException();
+    {
+        var normalized = PathGuard.Normalize(relativePath);
+
+        if (normalized.Length == 0)
+        {
+            throw StorageException.InvalidPath(normalized);
+        }
+
+        var remote = Resolve(normalized);
+
+        return Task.FromResult(Use(client =>
+        {
+            if (Find(client, normalized) is not { } entry || !client.Exists(remote) || !client.Get(remote).IsDirectory)
+            {
+                throw StorageException.NotFound(normalized);
+            }
+
+            // Ein Link ist selbst nie voll; hier zählt, was dahinter zu sehen ist.
+            if (entry.IsSymbolicLink && HasContent(client, remote))
+            {
+                return false;
+            }
+
+            try
+            {
+                entry.Delete();
+                return true;
+            }
+            catch (SftpException) when (HasContent(client, remote))
+            {
+                // Warum er einen Ordner nicht löscht, sagt der Server nicht; ist er leer, fehlte das Recht.
+                return false;
+            }
+        }));
+    }
+
+    private static bool HasContent(SftpClient client, string remote) => client.ListDirectory(remote).Any(file => file.Name is not ("." or ".."));
 
     public Task DeleteAsync(string relativePath, CancellationToken cancellationToken = default)
     {
@@ -448,78 +601,97 @@ public sealed class SftpStorageProvider : IStorageProvider, IPermissionStorage, 
     /// Hält die geliehene Verbindung, solange der Strom gebraucht wird, und gibt
     /// sie danach in den Pool zurück.
     /// </summary>
-    private sealed class ClientStream : Stream
+    private sealed class ClientStream(ConnectionPool<SftpClient>.Lease lease, Stream inner, CancellationToken cancellationToken) : Stream
     {
-        private readonly ConnectionPool<SftpClient>.Lease _lease;
-        private readonly Stream _inner;
+        private bool _closed;
 
-        public ClientStream(ConnectionPool<SftpClient>.Lease lease, Stream inner)
-        {
-            _lease = lease;
-            _inner = inner;
-        }
-
-        public override bool CanRead => _inner.CanRead;
-        public override bool CanSeek => _inner.CanSeek;
-        public override bool CanWrite => _inner.CanWrite;
-        public override long Length => _inner.Length;
+        public override bool CanRead => inner.CanRead;
+        public override bool CanSeek => inner.CanSeek;
+        public override bool CanWrite => inner.CanWrite;
+        public override long Length => Guarded(() => inner.Length);
 
         public override long Position
         {
-            get => _inner.Position;
-            set => _inner.Position = value;
+            get => inner.Position;
+            set => Seek(value, SeekOrigin.Begin);
         }
 
-        public override void Flush() => _inner.Flush();
-        public override int Read(byte[] buffer, int offset, int count) => Guarded(() => _inner.Read(buffer, offset, count));
-        public override long Seek(long offset, SeekOrigin origin) => _inner.Seek(offset, origin);
-        public override void SetLength(long value) => _inner.SetLength(value);
+        public override void Flush() => Guarded(() =>
+        {
+            inner.Flush();
+            return true;
+        });
+
+        public override int Read(byte[] buffer, int offset, int count) => Guarded(() => inner.Read(buffer, offset, count));
+        public override long Seek(long offset, SeekOrigin origin) => Guarded(() => inner.Seek(offset, origin));
+
+        public override void SetLength(long value) => Guarded(() =>
+        {
+            inner.SetLength(value);
+            return true;
+        });
 
         public override void Write(byte[] buffer, int offset, int count) => Guarded(() =>
         {
-            _inner.Write(buffer, offset, count);
+            inner.Write(buffer, offset, count);
             return true;
         });
 
         protected override void Dispose(bool disposing)
         {
-            if (disposing)
+            // Ein ZIP schließt seinen Strom selbst, danach noch einmal der, der ihn geöffnet hat.
+            if (disposing && !_closed)
             {
-                // Auf einer stummen Verbindung wartete auch das Schließen der Datei wieder bis zur Grenze.
-                if (_lease.Broken)
-                {
-                    _lease.Dispose();
-                }
+                _closed = true;
+
+                var isAbandoned = inner.CanWrite && cancellationToken.IsCancellationRequested;
+                lease.Broken |= isAbandoned;
 
                 try
                 {
-                    _inner.Dispose();
-                }
-                catch (SshOperationTimeoutException)
-                {
-                    _lease.Broken = true;
-                    throw;
+                    if (inner.CanWrite && !lease.Broken)
+                    {
+                        // Hat der Server den Kanal geschlossen, verschluckt das Schließen den Rest, statt es zu sagen.
+                        Flush();
+                    }
                 }
                 finally
                 {
-                    _lease.Dispose();
+                    Close();
+                }
+
+                if (isAbandoned)
+                {
+                    throw new OperationCanceledException(cancellationToken);
                 }
             }
 
             base.Dispose(disposing);
         }
 
-        private T Guarded<T>(Func<T> work)
+        private void Close()
         {
+            // Ohne Verbindung schließt SSH.NET still. Auf einer stummen wartete es wieder bis zur Grenze, und nach einem Abbruch schickte es noch
+            // den Rest, den es zurückhält - die halbe Datei sähe dann aus wie eine ganze.
+            if (lease.Broken)
+            {
+                lease.Dispose();
+            }
+
             try
             {
-                return work();
+                Guarded(() =>
+                {
+                    inner.Dispose();
+                    return true;
+                });
             }
-            catch (SshOperationTimeoutException)
+            finally
             {
-                _lease.Broken = true;
-                throw;
+                lease.Dispose();
             }
         }
+
+        private T Guarded<T>(Func<T> work) => SftpStorageProvider.Guarded(lease, work);
     }
 }
