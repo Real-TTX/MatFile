@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Net;
+using System.Text;
 using MatFile.Tests.Platform;
 using MatFile.Web.Data;
 using MatFile.Web.Storage;
@@ -231,6 +232,198 @@ public sealed class WebDavStorageTests : IAsyncLifetime
         Assert.Equal(knowsRanges ? 50_000 : content.Length, sent);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Only_a_server_that_stands_still_is_given_up(bool silent)
+    {
+        var content = Enumerable.Range(0, 60_000).Select(n => (byte)n).ToArray();
+        var list = Encoding.UTF8.GetBytes(MultiStatus(Folder("/"), FileAt("/a.txt", string.Empty)));
+        _answer = async http =>
+        {
+            var body = http.Request.Method == "GET" ? content : list;
+            http.Response.StatusCode = (int)(http.Request.Method == "GET" ? HttpStatusCode.OK : HttpStatusCode.MultiStatus);
+            http.Response.ContentLength = body.Length;
+
+            // Acht Stücke, jedes schneller als die Grenze, zusammen länger - oder nach dem dritten nichts mehr.
+            foreach (var (index, piece) in body.Chunk(body.Length / 8 + 1).Index())
+            {
+                await Task.Delay(silent && index == 3 ? Timeout.InfiniteTimeSpan : TimeSpan.FromMilliseconds(250), http.RequestAborted);
+                await http.Response.Body.WriteAsync(piece);
+                await http.Response.Body.FlushAsync();
+            }
+        };
+
+        IStorageProvider storage = Storage(answerLimit: silent ? 0.5 : 1.5);
+
+        if (!silent)
+        {
+            Assert.Equal(content, await ReadAsync(storage));
+            Assert.Single((await storage.ListAsync("")).Entries);
+            return;
+        }
+
+        Func<Task>[] calls =
+        [
+            () => ReadAsync(storage),
+            // Ein ZIP liest ohne await.
+            async () =>
+            {
+                await using var stream = await storage.OpenReadAsync("a.txt");
+                stream.CopyTo(Stream.Null);
+            },
+            () => storage.ListAsync(""),
+            () => storage.GetAsync("a.txt")
+        ];
+
+        foreach (var call in calls)
+        {
+            Assert.Equal("connection_failed", (await Assert.ThrowsAsync<StorageException>(() => call().WaitAsync(TimeSpan.FromSeconds(10)))).Code);
+        }
+    }
+
+    [Fact]
+    public async Task A_write_that_failed_is_never_sent()
+    {
+        _answer = NothingThereAsync;
+
+        // Stellvertretend für die volle Platte: ein Stück kommt nicht im Puffer an, und wer schreibt, schließt den Strom trotzdem.
+        var stream = await Storage().OpenWriteAsync("Bericht.docx", overwrite: true);
+        await stream.WriteAsync(new byte[100_000]);
+        var error = await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            async () => await stream.WriteAsync(new byte[100_000], new CancellationToken(canceled: true)));
+
+        Assert.Same(error, await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await stream.DisposeAsync()));
+        Assert.DoesNotContain("PUT", _methods);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_name_taken_during_the_upload_is_not_replaced_unasked(bool overwrite)
+    {
+        string? condition = null;
+        _answer = async http =>
+        {
+            if (http.Request.Method != "PUT")
+            {
+                await NothingThereAsync(http);
+                return;
+            }
+
+            // Inzwischen hat jemand anders dort gespeichert.
+            condition = http.Request.Headers.IfNoneMatch;
+            await http.Request.Body.CopyToAsync(Stream.Null);
+            http.Response.StatusCode = condition == "*" ? StatusCodes.Status412PreconditionFailed : StatusCodes.Status204NoContent;
+        };
+
+        var stream = await Storage().OpenWriteAsync("Video.mp4", overwrite);
+        await stream.WriteAsync(new byte[1000]);
+
+        if (overwrite)
+        {
+            await stream.DisposeAsync();
+            Assert.Null(condition);
+        }
+        else
+        {
+            Assert.Equal("conflict", (await Assert.ThrowsAsync<StorageException>(async () => await stream.DisposeAsync())).Code);
+        }
+    }
+
+    [Theory]
+    // Der gesperrte Eintrag zählt, nicht der Ordner darüber, der nur seinetwegen stehen blieb.
+    [InlineData("locked", 424, 423, 403)]
+    [InlineData("access_denied", 204, 403)]
+    [InlineData("space_full", 507)]
+    [InlineData("remote_error", 424)]
+    // Nichts gesagt heißt nicht: erledigt.
+    [InlineData("remote_error")]
+    [InlineData(null, 204, 200)]
+    public async Task What_was_left_behind_is_not_done(string? code, params int[] statuses)
+    {
+        _answer = http => MultiStatusAsync(http, statuses.Select((status, index)
+            => $"<D:response><D:href>/Projekt/{index}</D:href><D:status>HTTP/1.1 {status} Grund</D:status></D:response>").ToArray());
+        var storage = Storage();
+
+        foreach (var call in new[] { () => storage.DeleteAsync("Projekt"), () => storage.MoveAsync("Projekt", "Neu", overwrite: false) })
+        {
+            Assert.Equal(code, (await Record.ExceptionAsync(call) as StorageException)?.Code);
+        }
+    }
+
+    [Fact]
+    public async Task An_answer_nobody_can_read_is_not_done()
+    {
+        _answer = http =>
+        {
+            http.Response.StatusCode = StatusCodes.Status207MultiStatus;
+            return http.Response.WriteAsync("<html>Wartung");
+        };
+
+        Assert.NotNull(StorageFailure.CodeOf(await Assert.ThrowsAnyAsync<Exception>(() => Storage().DeleteAsync("Projekt"))));
+    }
+
+    [Theory]
+    [InlineData("Datei", "Datei", true)]
+    [InlineData("Datei", "Ordner", false)]
+    [InlineData("Ordner", "Datei", false)]
+    [InlineData("Ordner", "Ordner", false)]
+    [InlineData("Ordner", null, true)]
+    public async Task Only_a_file_replaces_only_a_file(string source, string? target, bool moves)
+    {
+        _answer = http =>
+        {
+            if (http.Request.Method == "MOVE")
+            {
+                http.Response.StatusCode = StatusCodes.Status204NoContent;
+                return Task.CompletedTask;
+            }
+
+            var kind = http.Request.Path == "/von" ? source : target;
+            return kind is null
+                ? NothingThereAsync(http)
+                : MultiStatusAsync(http, kind == "Ordner" ? Folder(http.Request.Path) : FileAt(http.Request.Path, "<D:getcontentlength>5</D:getcontentlength>"));
+        };
+
+        var error = await Record.ExceptionAsync(() => Storage().MoveAsync("von", "nach", overwrite: true));
+        Assert.Equal(moves ? null : "conflict", (error as StorageException)?.Code);
+        Assert.Equal(moves, _methods.Contains("MOVE"));
+    }
+
+    [Theory]
+    [InlineData(true, "/Alt/")]
+    [InlineData(true, "/Alt")]
+    [InlineData(false, "/Alt/", "/Alt/.htaccess")]
+    // Zählt der Server etwas anderes auf als den Ordner, weiß niemand, was darin ist.
+    [InlineData(false, "/anderswo/")]
+    [InlineData(false)]
+    public async Task Only_an_empty_folder_is_deleted_as_an_empty_one(bool deletes, params string[] hrefs)
+    {
+        _answer = http =>
+        {
+            Assert.True(http.Request.Method == "DELETE" || http.Request.Headers["Depth"] == "1");
+            return http.Request.Method == "DELETE"
+                ? Task.CompletedTask
+                : MultiStatusAsync(http, hrefs.Select((href, index) => index == 0 ? Folder(href) : FileAt(href, string.Empty)).ToArray());
+        };
+
+        Assert.Equal(deletes, await Storage().DeleteEmptyDirectoryAsync("Alt"));
+        Assert.Equal(deletes, _methods.Contains("DELETE"));
+    }
+
+    [Fact]
+    public async Task What_is_no_folder_is_not_deleted_as_an_empty_one()
+    {
+        _answer = http => MultiStatusAsync(http, FileAt("/Alt", string.Empty));
+        Assert.False(await Storage().DeleteEmptyDirectoryAsync("Alt"));
+
+        _answer = NothingThereAsync;
+        Assert.Equal("not_found", (await Assert.ThrowsAsync<StorageException>(() => Storage().DeleteEmptyDirectoryAsync("Alt"))).Code);
+        Assert.Equal("invalid_path", (await Assert.ThrowsAsync<StorageException>(() => Storage().DeleteEmptyDirectoryAsync("/"))).Code);
+        Assert.DoesNotContain("DELETE", _methods);
+    }
+
     /// <summary>Die Grenze von HttpClient gälte auch für den Inhalt; sie darf nicht wiederkommen.</summary>
     [Fact]
     public async Task The_client_of_the_app_does_not_limit_the_whole_transfer()
@@ -256,11 +449,28 @@ public sealed class WebDavStorageTests : IAsyncLifetime
         await stream.WriteAsync(content);
     }
 
+    private static async Task<byte[]> ReadAsync(IStorageProvider storage)
+    {
+        await using var stream = await storage.OpenReadAsync("a.txt");
+        var content = new MemoryStream();
+        await stream.CopyToAsync(content);
+        return content.ToArray();
+    }
+
+    private static Task NothingThereAsync(HttpContext http)
+    {
+        http.Response.StatusCode = StatusCodes.Status404NotFound;
+        return Task.CompletedTask;
+    }
+
     private static Task MultiStatusAsync(HttpContext http, params string[] responses)
     {
         http.Response.StatusCode = (int)HttpStatusCode.MultiStatus;
-        return http.Response.WriteAsync($"""<?xml version="1.0"?><D:multistatus xmlns:D="DAV:">{string.Concat(responses)}</D:multistatus>""");
+        return http.Response.WriteAsync(MultiStatus(responses));
     }
+
+    private static string MultiStatus(params string[] responses)
+        => $"""<?xml version="1.0"?><D:multistatus xmlns:D="DAV:">{string.Concat(responses)}</D:multistatus>""";
 
     private static string Folder(string href) => Response(href, "<D:resourcetype><D:collection/></D:resourcetype>");
 
