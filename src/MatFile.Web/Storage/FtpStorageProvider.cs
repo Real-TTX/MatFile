@@ -393,15 +393,12 @@ public sealed class FtpStorageProvider : IStorageProvider, IPermissionStorage
         using var lease = Connect(cancellationToken);
         var client = lease.Client;
 
-        // DELE trifft den Eintrag selbst: eine Datei oder einen Link, auch den auf einen Ordner. Nur echte Ordner lehnt der Server ab.
-        var refusal = await CommandAsync(client, "DELE", remote, cancellationToken);
-
-        if (refusal.Success)
+        if (await RemoveAsync(client, remote, cancellationToken) is not { } refusal)
         {
             return;
         }
 
-        var (entry, parent) = await FindAsync(client, remote, cancellationToken);
+        var (entry, parents) = await FindAsync(client, remote, cancellationToken);
 
         if (entry is null
             && !await client.DirectoryExists(remote, cancellationToken)
@@ -410,22 +407,34 @@ public sealed class FtpStorageProvider : IStorageProvider, IPermissionStorage
             throw StorageException.NotFound(PathGuard.Normalize(relativePath));
         }
 
-        await DeleteFolderAsync(client, remote, entry, parent, refusal, cancellationToken);
+        await DeleteFolderAsync(client, remote, entry, parents, refusal, cancellationToken);
     }
 
     /// <summary>
-    /// Löscht einen Ordner mit allem darin, nachdem der Server DELE abgelehnt hat. Hinein geht es nur, wenn es wirklich ein Ordner ist, sonst
-    /// bleibt es bei der Ablehnung. Zwei Zeichen verraten einen Link: die Liste nennt ihn so, oder man steht nach dem Betreten woanders -
-    /// mancher Server gibt Links in der Liste als Ordner aus.
+    /// Löscht den Eintrag selbst, nie etwas darin: DELE eine Datei oder einen Link, RMD einen leeren Ordner. Unter Windows lehnt DELE auch den
+    /// Link auf einen Ordner ab, und nichts verrät ihn dort - RMD entfernt ihn aber, ohne sein Ziel anzurühren.
+    /// </summary>
+    /// <returns>Null, wenn der Eintrag weg ist, sonst die Ablehnung.</returns>
+    private static async Task<FtpReply?> RemoveAsync(AsyncFtpClient client, string path, CancellationToken cancellationToken)
+    {
+        var refusal = await CommandAsync(client, "DELE", path, cancellationToken);
+        return refusal.Success || (await CommandAsync(client, "RMD", path, cancellationToken)).Success ? null : refusal;
+    }
+
+    /// <summary>
+    /// Löscht einen Ordner mit allem darin, nachdem er sich selbst nicht löschen ließ. Hinein geht es nur, wenn es wirklich ein Ordner ist,
+    /// sonst bleibt es bei der Ablehnung. Zwei Zeichen verraten einen Link: eine Liste nennt ihn so, oder man steht nach dem Betreten woanders.
+    /// Unerkannt bleibt er nur, wo der Server beides verschweigt (Windows, ProFTPD mit "ShowSymlinks off") und zugleich das Recht fehlt, ihn zu
+    /// löschen: dann unterscheidet ihn nichts mehr von einem Ordner.
     /// </summary>
     /// <param name="listed">Der Eintrag, wie ihn der Ordner darüber auflistet.</param>
-    /// <param name="parent">Wo der Ordner darüber wirklich liegt.</param>
+    /// <param name="parents">Wo der Ordner darüber wirklich liegt, siehe <see cref="PlacesOf"/>.</param>
     private static async Task DeleteFolderAsync(
-        AsyncFtpClient client, string path, FtpListItem? listed, string? parent, FtpReply refusal, CancellationToken cancellationToken)
+        AsyncFtpClient client, string path, FtpListItem? listed, List<string> parents, FtpReply refusal, CancellationToken cancellationToken)
     {
         if (listed?.Type != FtpObjectType.Directory
             || await LookIntoAsync(client, path, cancellationToken) is not { } folder
-            || folder.Place != $"{parent}/{NameOf(path)}")
+            || !parents.Any(parent => folder.Places.Contains($"{parent}/{NameOf(path)}")))
         {
             throw new FtpCommandException(refusal);
         }
@@ -433,11 +442,10 @@ public sealed class FtpStorageProvider : IStorageProvider, IPermissionStorage
         foreach (var child in folder.Entries)
         {
             var childPath = $"{path}/{ListedName(child)}";
-            var answer = await CommandAsync(client, "DELE", childPath, cancellationToken);
 
-            if (!answer.Success)
+            if (await RemoveAsync(client, childPath, cancellationToken) is { } answer)
             {
-                await DeleteFolderAsync(client, childPath, child, folder.Place, answer, cancellationToken);
+                await DeleteFolderAsync(client, childPath, child, folder.Places, answer, cancellationToken);
             }
         }
 
@@ -540,7 +548,7 @@ public sealed class FtpStorageProvider : IStorageProvider, IPermissionStorage
     /// Betritt einen Ordner und sagt, wo man dort steht und was darin ist, auch Namen mit Punkt. Null, wenn sich der Pfad nicht betreten lässt.
     /// Aufgelistet wird von innen: einen Pfad hinter LIST liest mancher Server als Muster, und FluentFTP schneidet Leerzeichen davon ab.
     /// </summary>
-    private static async Task<(string? Place, List<FtpListItem> Entries)?> LookIntoAsync(
+    private static async Task<(List<string> Places, List<FtpListItem> Entries)?> LookIntoAsync(
         AsyncFtpClient client, string path, CancellationToken cancellationToken)
     {
         var before = await client.GetWorkingDirectory(cancellationToken);
@@ -552,17 +560,22 @@ public sealed class FtpStorageProvider : IStorageProvider, IPermissionStorage
 
         try
         {
-            var place = PlaceOf(await client.Execute("PWD", cancellationToken));
-            var items = await client.GetListing(
-                path, FtpListOption.ForceList | FtpListOption.AllFiles | FtpListOption.NoPath, cancellationToken);
+            var places = PlacesOf(await client.Execute("PWD", cancellationToken));
+            var entries = await ListHereAsync(client, path, FtpListOption.Auto, cancellationToken);
 
-            if (items.Length == 0)
+            if (client.HasFeature(FtpCapability.MLST))
             {
-                // Nicht jeder Server kennt "-a".
-                items = await client.GetListing(path, FtpListOption.NoPath, cancellationToken);
+                // Namen und Arten stehen dann in MLSD. Einen Link nennt mancher Server dort aber wie sein Ziel oder gar nicht, erst LIST zeigt ihn.
+                foreach (var link in await ListHereAsync(client, path, FtpListOption.ForceList, cancellationToken))
+                {
+                    if (link.Type == FtpObjectType.Link)
+                    {
+                        MarkLink(entries, link);
+                    }
+                }
             }
 
-            return (place, items.Where(item => item.Name is not ("." or "..")).ToList());
+            return (places, entries);
         }
         finally
         {
@@ -574,18 +587,59 @@ public sealed class FtpStorageProvider : IStorageProvider, IPermissionStorage
         }
     }
 
-    /// <summary>Der Ordner aus der Antwort auf PWD, ohne Schrägstrich am Ende. Ein Anführungszeichen im Namen steht dort doppelt.</summary>
-    private static string? PlaceOf(FtpReply reply)
-        => Regex.Match(reply.Message ?? string.Empty, "\"((?:[^\"]|\"\")*)\"") is { Success: true } match
-            ? match.Groups[1].Value.Replace("\"\"", "\"").TrimEnd('/')
-            : null;
+    /// <summary>Was in dem Ordner ist, in dem die Verbindung gerade steht.</summary>
+    private static async Task<List<FtpListItem>> ListHereAsync(
+        AsyncFtpClient client, string path, FtpListOption kind, CancellationToken cancellationToken)
+    {
+        var items = await client.GetListing(path, kind | FtpListOption.AllFiles | FtpListOption.NoPath, cancellationToken);
+
+        if (items.Length == 0)
+        {
+            // Nicht jeder Server kennt "-a".
+            items = await client.GetListing(path, kind | FtpListOption.NoPath, cancellationToken);
+        }
+
+        return items.Where(item => item.Name is not ("." or "..")).ToList();
+    }
+
+    /// <summary>
+    /// Überträgt einen Link aus LIST auf die Einträge aus MLSD. Gesucht wird in der ganzen Zeile: enthält die Gruppe ein Leerzeichen
+    /// ("domain users"), liest FluentFTP den Namen falsch. Passen mehrere Namen, ist es der längste - "Fotos" steckt auch in "Alle Fotos".
+    /// </summary>
+    private static void MarkLink(List<FtpListItem> entries, FtpListItem link)
+    {
+        if (entries.Where(entry => link.Input.Contains($" {entry.Name} -> ")).MaxBy(entry => entry.Name.Length) is { } same)
+        {
+            same.Type = FtpObjectType.Link;
+        }
+        else
+        {
+            entries.Add(link);
+        }
+    }
+
+    /// <summary>
+    /// Der Ordner aus der Antwort auf PWD, ohne Schrägstrich am Ende. Ein Anführungszeichen im Namen steht dort doppelt, bei Pure-FTPd aber
+    /// einfach, und dann ist nicht zu erkennen, welches das letzte ist: deshalb jede Lesart, die möglich ist.
+    /// </summary>
+    private static List<string> PlacesOf(FtpReply reply)
+    {
+        var message = reply.Message ?? string.Empty;
+        var start = message.IndexOf('"') + 1;
+
+        return Regex.Matches(message, "\"(?= |$)")
+            .Where(end => end.Index >= start)
+            .Select(end => message[start..end.Index].TrimEnd('/'))
+            .SelectMany(place => new[] { place, place.Replace("\"\"", "\"") })
+            .ToList();
+    }
 
     /// <summary>Der Eintrag, wie ihn der Ordner darüber auflistet - ein Link bleibt dabei ein Link -, und wo dieser Ordner wirklich liegt.</summary>
-    private static async Task<(FtpListItem? Entry, string? Parent)> FindAsync(
+    private static async Task<(FtpListItem? Entry, List<string> Parents)> FindAsync(
         AsyncFtpClient client, string remote, CancellationToken cancellationToken)
     {
         var folder = await LookIntoAsync(client, ParentOf(remote), cancellationToken);
-        return (folder?.Entries.FirstOrDefault(item => ListedName(item) == NameOf(remote)), folder?.Place);
+        return (folder?.Entries.FirstOrDefault(item => ListedName(item) == NameOf(remote)), folder?.Places ?? []);
     }
 
     /// <summary>
@@ -810,6 +864,13 @@ public sealed class FtpStorageProvider : IStorageProvider, IPermissionStorage
             }
             catch (Exception exception) when (!cancellationToken.IsCancellationRequested)
             {
+                if (IsComplete)
+                {
+                    // Dauert eine Übertragung lange, vergisst mancher Router die stille Verbindung, auf der diese Antwort käme. Gefehlt hat nichts.
+                    _lease.Broken = true;
+                    return;
+                }
+
                 throw new StorageException("connection_failed", exception.Message);
             }
 

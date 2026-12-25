@@ -284,6 +284,34 @@ public sealed class FtpStorageTests : IAsyncLifetime
         Assert.Equal(3, _server.Commands.Count(command => command == "USER"));
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_missing_last_word_matters_only_where_nothing_else_tells_the_length(bool knowsSize)
+    {
+        _server.AddFile("/Film.mp4", Bytes(200_000));
+        _server.HangsUpAfterSending = true;
+
+        if (!knowsSize)
+        {
+            _server.Features.Remove("SIZE");
+        }
+
+        var storage = Storage();
+
+        if (knowsSize)
+        {
+            Assert.Equal(Bytes(200_000), await ReadAsync(storage, "Film.mp4"));
+        }
+        else
+        {
+            Assert.Equal("connection_failed", (await Assert.ThrowsAsync<StorageException>(() => ReadAsync(storage, "Film.mp4"))).Code);
+        }
+
+        await storage.ListAsync("");
+        Assert.Equal(2, _server.Commands.Count(command => command == "USER"));
+    }
+
     [Fact]
     public async Task A_whole_file_leaves_its_connection_to_the_next()
     {
@@ -332,13 +360,21 @@ public sealed class FtpStorageTests : IAsyncLifetime
     // ---------------------------------------------------------------- Löschen
 
     [Theory]
-    // Die Liste nennt den Link, oder PWD nennt nach dem Betreten sein Ziel - oder beides.
+    // Eine Liste nennt den Link, oder PWD nennt nach dem Betreten sein Ziel - oder beides.
     [InlineData(false, false)]
     [InlineData(false, true)]
-    [InlineData(true, false)]
-    public async Task Deleting_a_link_leaves_alone_what_it_points_to(bool listsLinksAsFolders, bool namesFoldersAsEntered)
+    [InlineData(false, false, "LIST")]
+    [InlineData(true, true)]
+    [InlineData(true, true, "MLSD")]
+    [InlineData(true, false, "LIST", "MLSD")]
+    public async Task Deleting_a_link_leaves_alone_what_it_points_to(bool knowsMlsd, bool namesFoldersAsEntered, params string[] listsThatFollowLinks)
     {
-        (_server.ListsLinksAsFolders, _server.NamesFoldersAsEntered) = (listsLinksAsFolders, namesFoldersAsEntered);
+        if (knowsMlsd)
+        {
+            _server.Features.Add("MLST");
+        }
+
+        (_server.NamesFoldersAsEntered, _server.ListsThatFollowLinks) = (namesFoldersAsEntered, listsThatFollowLinks);
         _server.AddFolder("/public_html");
         _server.AddFile("/public_html/index.html", Bytes(10));
         _server.AddLink("/www", "/public_html");
@@ -364,15 +400,81 @@ public sealed class FtpStorageTests : IAsyncLifetime
         Assert.DoesNotContain(_server.Lines, line => line.StartsWith("DELE /www/") || line.StartsWith("DELE /Alt/live/"));
     }
 
-    [Theory]
-    [InlineData]
-    [InlineData("SIZE", "MDTM", "MLST type*;size*;modify*;", "MLST")]
-    public async Task A_folder_is_deleted_with_everything_in_it(params string[] features)
+    [Fact]
+    public async Task A_folder_link_on_Windows_is_removed_without_what_it_points_to()
     {
+        // Eine Junction steht dort als Ordner in der Liste, und PWD nennt den Pfad, mit dem sie betreten wurde.
+        _server.RemovesFolderLinksLikeFolders = _server.NamesFoldersAsEntered = true;
+        _server.ListsThatFollowLinks = ["LIST"];
+        _server.AddFolder("/public");
+        _server.AddFile("/public/index.html", Bytes(10));
+        _server.AddLink("/www", "/public");
+        _server.AddFolder("/Alt");
+        _server.AddFile("/Alt/a.txt", Bytes(1));
+        _server.AddLink("/Alt/live", "/public");
+        var storage = Storage();
+
+        await storage.DeleteAsync("www");
+        await storage.DeleteAsync("Alt");
+
+        Assert.Equal(["/public", "/public/index.html"], Names());
+        Assert.DoesNotContain(_server.Lines, line => line.Contains("/www/") || line.Contains("/live/"));
+    }
+
+    [Fact]
+    public async Task A_group_with_a_space_in_its_name_hides_neither_folders_nor_links()
+    {
+        _server.Features.Add("MLST");
+        (_server.Group, _server.NamesFoldersAsEntered, _server.ListsThatFollowLinks) = ("domain users", true, ["MLSD"]);
+        _server.AddFolder("/Alle Fotos");
+        _server.AddFile("/Alle Fotos/Meer.jpg", Bytes(1));
+        _server.AddFolder("/Alt");
+        _server.AddFolder("/Alt/Fotos");
+        _server.AddFile("/Alt/Fotos/Berg.jpg", Bytes(1));
+        _server.AddLink("/Alt/Alle Fotos", "/Alle Fotos");
+        var storage = Storage();
+
+        // MLSD nennt den Link einen Ordner, und löschen lässt er sich nicht: dann bleibt sein Ziel, wie es ist.
+        _server.Script = line => line == "DELE /Alt/Alle Fotos" ? "550 Permission denied." : null;
+        Assert.Equal("access_denied", StorageFailure.CodeOf(await Assert.ThrowsAnyAsync<Exception>(() => storage.DeleteAsync("Alt/Alle Fotos"))));
+        Assert.NotNull(_server.ContentOf("/Alle Fotos/Meer.jpg"));
+
+        // Der Ordner, dessen Name am Ende des Links steht, ist trotzdem einer.
+        await storage.DeleteAsync("Alt/Fotos");
+        Assert.Equal(["/Alle Fotos", "/Alle Fotos/Meer.jpg", "/Alt", "/Alt/Alle Fotos"], Names());
+
+        _server.Script = _ => null;
+        await storage.DeleteAsync("Alt");
+        Assert.Equal(["/Alle Fotos", "/Alle Fotos/Meer.jpg"], Names());
+    }
+
+    [Fact]
+    public async Task A_link_to_nowhere_is_deleted_even_if_only_one_list_shows_it()
+    {
+        _server.Features.Add("MLST");
+        _server.ListsThatFollowLinks = ["MLSD"];
+        _server.AddFolder("/Alt");
+        _server.AddLink("/Alt/tot", "/gibt es nicht");
+
+        await Storage().DeleteAsync("Alt");
+        Assert.Empty(_server.Entries);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    [InlineData(false, "SIZE", "MDTM", "MLST type*;size*;modify*;", "MLST")]
+    public async Task A_folder_is_deleted_with_everything_in_it(bool leavesQuotesAlone, params string[] features)
+    {
+        _server.LeavesQuotesAlone = leavesQuotesAlone;
         _server.Features.Clear();
         _server.Features.UnionWith(features);
-        string[] folders = ["/Alt", "/Alt/Fotos [2024]", "/Alt/Fotos [2024]/ mit Rand ", "/Alt/sagt \"ja\"", "/Alt/.git"];
-        string[] files = ["/Alt/a.txt", "/Alt/a.txt ", "/Alt/50%;|.pdf", "/Alt/.htaccess", "/Alt/Fotos [2024]/ mit Rand /b..c", "/Alt/.git/HEAD"];
+        string[] folders = ["/Alt", "/Alt/Fotos [2024]", "/Alt/Fotos [2024]/ mit Rand ", "/Alt/sagt \"ja\"", "/Alt/Monitor 24\" neu", "/Alt/.git"];
+        string[] files =
+        [
+            "/Alt/a.txt", "/Alt/a.txt ", "/Alt/50%;|.pdf", "/Alt/.htaccess", "/Alt/Fotos [2024]/ mit Rand /b..c", "/Alt/sagt \"ja\"/nein", "/Alt/Monitor 24\" neu/Rechnung.pdf",
+            "/Alt/.git/HEAD"
+        ];
         Array.ForEach(folders, _server.AddFolder);
         Array.ForEach(files, path => _server.AddFile(path, Bytes(1)));
         _server.AddFile("/Alt und neu.txt", Bytes(1));

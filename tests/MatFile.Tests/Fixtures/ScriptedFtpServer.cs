@@ -43,17 +43,32 @@ internal sealed class ScriptedFtpServer : IAsyncDisposable
     /// <summary>Dasselbe für eine ganze Zeile wie <c>DELE /www</c>; null: der Server antwortet selbst.</summary>
     public Func<string, string?> Script { get; set; } = _ => null;
 
-    /// <summary>Links stehen in jeder Liste als Ordner, wie bei manchem Webhoster.</summary>
-    public bool ListsLinksAsFolders { get; set; }
+    /// <summary>
+    /// In diesen Listen (<c>LIST</c>, <c>MLSD</c>) steht statt eines Links das, wohin er führt, wie bei manchem Webhoster. Führt er ins Leere,
+    /// fehlt er dort.
+    /// </summary>
+    public string[] ListsThatFollowLinks { get; set; } = [];
+
+    /// <summary>Wie Windows: DELE lehnt einen Link auf einen Ordner ab, RMD entfernt ihn selbst.</summary>
+    public bool RemovesFolderLinksLikeFolders { get; set; }
+
+    /// <summary>Die Gruppe in LIST; in einer Windows-Domäne enthält sie ein Leerzeichen.</summary>
+    public string Group { get; set; } = "ftp";
 
     /// <summary>PWD nennt den Pfad, mit dem der Ordner betreten wurde; sonst den, zu dem ein Link führt.</summary>
     public bool NamesFoldersAsEntered { get; set; }
+
+    /// <summary>Ein Anführungszeichen im Namen eines Ordners steht in der Antwort auf PWD nicht doppelt, wie bei Pure-FTPd.</summary>
+    public bool LeavesQuotesAlone { get; set; }
 
     /// <summary>RNTO auf einen vergebenen Namen wird abgelehnt; sonst ersetzt es die Datei, wie unter Unix.</summary>
     public bool RefusesTakenNames { get; set; }
 
     /// <summary>Die Antwort nach dem letzten Byte eines Downloads (sonst 226); leer: es kommt keine.</summary>
     public string? SendAnswer { get; set; }
+
+    /// <summary>Statt nach dem letzten Byte eines Downloads zu antworten, reißt der Server die Verbindung ab, wie ein Router dazwischen.</summary>
+    public bool HangsUpAfterSending { get; set; }
 
     /// <summary>Nach so vielen Bytes eines Downloads schließt der Server die Datenverbindung, ganz ordentlich.</summary>
     public int SendLimit { get; set; } = int.MaxValue;
@@ -132,6 +147,10 @@ internal sealed class ScriptedFtpServer : IAsyncDisposable
     }
 
     private bool IsFolder(string path) => path == "/" || (Entries.TryGetValue(path, out var entry) && entry is { Content: null, Target: null });
+
+    /// <summary>Löscht RMD diesen Eintrag? Ein Ordner muss dafür leer sein, ein Link nicht: angefasst wird nur er.</summary>
+    private bool IsRemovedLikeFolder(string path) => Entries.TryGetValue(path, out var entry)
+        && (entry.Target is null ? IsFolder(path) && !ChildrenOf(path).Any() : RemovesFolderLinksLikeFolders && IsFolder(Follow(path)));
 
     /// <summary>Wohin ein Pfad führt, wenn man jedem Link auf dem Weg folgt.</summary>
     private string Follow(string path)
@@ -220,7 +239,7 @@ internal sealed class ScriptedFtpServer : IAsyncDisposable
             "FEAT" => SayAsync($"211-Features:\r\n{string.Concat(server.Features.Select(name => $" {name}\r\n"))}211 End"),
             "OPTS" or "NOOP" => SayAsync("200 Ok."),
             "TYPE" => SwitchAsync(argument),
-            "PWD" => SayAsync($"257 \"{(server.NamesFoldersAsEntered ? _shown : _folder).Replace("\"", "\"\"")}\" ist der Ordner."),
+            "PWD" => SayAsync($"257 \"{Quoted(server.NamesFoldersAsEntered ? _shown : _folder)}\" ist der Ordner."),
             "CWD" => EnterAsync(Absolute(argument)),
             "EPSV" => ListenAsync(),
             "LIST" when argument.StartsWith("-a") => ListAsync(command, Resolve(argument[2..].TrimStart()), stop, withDots: true),
@@ -237,11 +256,9 @@ internal sealed class ScriptedFtpServer : IAsyncDisposable
             "STOR" => ReceiveFileAsync(Resolve(argument), stop),
             "MKD" => ChangeAsync(!server.Entries.ContainsKey(Own(argument)), () => server.AddFolder(Own(argument)), "257 Angelegt."),
             "DELE" => ChangeAsync(
-                server.Entries.ContainsKey(Own(argument)) && !server.IsFolder(Own(argument)),
+                server.Entries.ContainsKey(Own(argument)) && !server.IsFolder(Own(argument)) && !server.IsRemovedLikeFolder(Own(argument)),
                 () => server.Entries.TryRemove(Own(argument), out _)),
-            "RMD" => ChangeAsync(
-                server.Entries.ContainsKey(Own(argument)) && server.IsFolder(Own(argument)) && !server.ChildrenOf(Own(argument)).Any(),
-                () => server.Entries.TryRemove(Own(argument), out _)),
+            "RMD" => ChangeAsync(server.IsRemovedLikeFolder(Own(argument)), () => server.Entries.TryRemove(Own(argument), out _)),
             "RNFR" => ChangeAsync(server.Entries.ContainsKey(Own(argument)), () => _renameFrom = Own(argument), "350 Und wohin?"),
             "RNTO" => ChangeAsync(
                 _renameFrom is not null && !server.IsFolder(Own(argument)) && !(server.RefusesTakenNames && server.Entries.ContainsKey(Own(argument))),
@@ -249,6 +266,8 @@ internal sealed class ScriptedFtpServer : IAsyncDisposable
             "QUIT" => SayAsync("221 Bis bald."),
             _ => SayAsync("502 Kenne ich nicht.")
         };
+
+        private string Quoted(string folder) => server.LeavesQuotesAlone ? folder : folder.Replace("\"", "\"\"");
 
         private Task ChangeAsync(bool possible, Action change, string answer = "250 Erledigt.")
         {
@@ -329,8 +348,14 @@ internal sealed class ScriptedFtpServer : IAsyncDisposable
         private Task ListAsync(string command, string folder, CancellationToken stop, bool withDots = false) => TransferAsync(
             async stream =>
             {
-                foreach (var (path, entry) in server.ChildrenOf(folder).Where(entry => withDots || !NameOf(entry.Key).StartsWith('.')))
+                // MLSD nennt auch Namen mit Punkt von sich aus.
+                foreach (var (path, own) in server.ChildrenOf(folder).Where(entry => withDots || command == "MLSD" || !NameOf(entry.Key).StartsWith('.')))
                 {
+                    if ((server.ListsThatFollowLinks.Contains(command) ? server.Entries.GetValueOrDefault(server.Follow(path)) : own) is not { } entry)
+                    {
+                        continue;
+                    }
+
                     var line = command switch
                     {
                         "NLST" => path,
@@ -348,9 +373,7 @@ internal sealed class ScriptedFtpServer : IAsyncDisposable
             ? SayAsync($"250-Bitte:\r\n {Facts(entry)} {path}\r\n250 End")
             : SayAsync("550 Gibt es nicht.");
 
-        private string? LinkOf(Entry entry) => server.ListsLinksAsFolders ? null : entry.Target;
-
-        private string Facts(Entry entry) => LinkOf(entry) is not null
+        private static string Facts(Entry entry) => entry.Target is not null
             ? $"type=OS.unix=symlink;modify={entry.Modified:yyyyMMddHHmmss};"
             : entry.Content is null
                 ? $"type=dir;modify={entry.Modified:yyyyMMddHHmmss};"
@@ -362,14 +385,14 @@ internal sealed class ScriptedFtpServer : IAsyncDisposable
             var time = entry.Modified.ToString(
                 entry.Modified > DateTime.UtcNow.AddDays(-180) ? "MMM dd HH:mm" : "MMM dd  yyyy", CultureInfo.InvariantCulture);
 
-            if (LinkOf(entry) is { } target)
+            if (entry.Target is { } target)
             {
-                return $"lrwxrwxrwx    1 ftp      ftp      {target.Length,8} {time} {name} -> {target.TrimStart('/')}";
+                return $"lrwxrwxrwx    1 ftp      {server.Group,-8} {target.Length,8} {time} {name} -> {target.TrimStart('/')}";
             }
 
             return entry.Content is null
-                ? $"drwxr-xr-x    2 ftp      ftp          4096 {time} {name}"
-                : $"-rw-r--r--    1 ftp      ftp      {entry.Content.Length,8} {time} {name}";
+                ? $"drwxr-xr-x    2 ftp      {server.Group,-8}     4096 {time} {name}"
+                : $"-rw-r--r--    1 ftp      {server.Group,-8} {entry.Content.Length,8} {time} {name}";
         }
 
         private async Task SendFileAsync(string path, CancellationToken stop)
@@ -396,8 +419,14 @@ internal sealed class ScriptedFtpServer : IAsyncDisposable
                         position += block.Length;
                     }
                 },
-                () => LastWord(server.SendAnswer),
+                () => server.HangsUpAfterSending ? null : LastWord(server.SendAnswer),
                 stop);
+
+            if (server.HangsUpAfterSending)
+            {
+                // Ohne Abschied: auf einen ordentlichen wartet FluentFTP noch eine halbe Minute.
+                connection.Client.Close(timeout: 0);
+            }
         }
 
         private Task ReceiveFileAsync(string path, CancellationToken stop) => TransferAsync(
