@@ -52,7 +52,8 @@ and a user management that decides who may see and change what.
 - **Access rights** (rwx) through *Properties* – local, SFTP and FTP
 
 **Users and operations**
-- Local user management with **roles** and a permission matrix per storage location
+- Local user management with **roles** and a permission matrix per storage location. Replacing an
+  existing file takes *Write* besides *Upload*; copying into another location takes *Download*
 - **Administration area**: users, roles, storage locations, system settings, activity log
 - Account lockout and a **rate limit** on sign-in attempts, forced password change
 - Sessions survive a container restart, **activity log** across all actions

@@ -12,12 +12,21 @@ namespace MatFile.Web.Services;
 /// </summary>
 public sealed class FileOperationService
 {
-    private const int ProgressChunk = 1;
+    /// <summary>
+    /// So viele Dateien werden beim Verschieben auf einmal mit der Liste ihres Ordners verglichen, bevor sie gelöscht werden. Einzeln nachzufragen
+    /// kostet manchen Server jedes Mal die ganze Liste; bei sehr vielen läge der Vergleich lange zurück, bis die letzte an der Reihe ist.
+    /// </summary>
+    private const int ComparedAtOnce = 200;
+
+    /// <summary>So heißen Archive im Zwischenspeicher, solange aus ihnen entpackt wird.</summary>
+    private const string ExtractPrefix = "extract-";
 
     private readonly MatFileDbContext _db;
     private readonly StorageRootService _roots;
     private readonly JobService _jobs;
     private readonly FolderLists _lists;
+    private readonly FileWriter _writer;
+    private readonly MatFilePaths _paths;
     private readonly ILogger<FileOperationService> _logger;
 
     public FileOperationService(
@@ -25,12 +34,16 @@ public sealed class FileOperationService
         StorageRootService roots,
         JobService jobs,
         FolderLists lists,
+        FileWriter writer,
+        MatFilePaths paths,
         ILogger<FileOperationService> logger)
     {
         _db = db;
         _roots = roots;
         _jobs = jobs;
         _lists = lists;
+        _writer = writer;
+        _paths = paths;
         _logger = logger;
     }
 
@@ -155,7 +168,7 @@ public sealed class FileOperationService
             return await access.Provider.GetAsync(path) ?? throw StorageException.NotFound(path);
         }
 
-        var entry = await RenameEntryAsync(access.Provider, path, newName);
+        var entry = await RenameEntryAsync(access.Provider, path, newName, _logger);
         await LogAsync(userId, "Rename", rootId, entry.Path, OfDevice(device));
         return entry;
     }
@@ -164,7 +177,7 @@ public sealed class FileOperationService
     /// Auch aus "foto.jpg" darf "Foto.jpg" werden. Wo Groß- und Kleinschreibung nicht zählt (SMB, Windows), steht dem neuen Namen
     /// der Eintrag selbst im Weg - dann geht es über einen Zwischennamen.
     /// </summary>
-    private static async Task<StorageEntry> RenameEntryAsync(IStorageProvider provider, string path, string newName)
+    public static async Task<StorageEntry> RenameEntryAsync(IStorageProvider provider, string path, string newName, ILogger logger)
     {
         try
         {
@@ -190,9 +203,46 @@ public sealed class FileOperationService
             }
             catch
             {
-                await provider.RenameAsync(PathGuard.Combine(parent, between), oldName);
+                if (await RenameBackAsync(provider, parent, between, oldName, newName, logger) is { } renamed)
+                {
+                    return renamed;
+                }
+
                 throw;
             }
+        }
+    }
+
+    /// <summary>
+    /// Der zweite Schritt ist gescheitert: der Eintrag soll nicht unter dem Zwischennamen bleiben, auch wenn die Verbindung gerade weg ist.
+    /// Liefert ihn unter dem neuen Namen, falls nur die Antwort verloren ging.
+    /// </summary>
+    private static async Task<StorageEntry?> RenameBackAsync(
+        IStorageProvider provider, string? parent, string between, string oldName, string newName, ILogger logger)
+    {
+        for (var pause = TimeSpan.FromMilliseconds(500); ; pause *= 2)
+        {
+            try
+            {
+                // Vorher gab es hier keinen Eintrag, der genau so heißt.
+                if ((await provider.ListAsync(parent)).Entries.FirstOrDefault(entry => entry.Name == newName) is { } renamed)
+                {
+                    return renamed;
+                }
+
+                await provider.RenameAsync(PathGuard.Combine(parent, between), oldName);
+                return null;
+            }
+            catch (Exception exception)
+            {
+                if (pause > TimeSpan.FromSeconds(2))
+                {
+                    logger.LogError(exception, "Umbenennen abgebrochen: {Path} heißt jetzt {Hidden}", PathGuard.Combine(parent, oldName), between);
+                    return null;
+                }
+            }
+
+            await Task.Delay(pause);
         }
     }
 
@@ -216,12 +266,16 @@ public sealed class FileOperationService
     public async Task<JobTask> EnqueueTransferAsync(
         long userId, long sourceRootId, string[] paths, long targetRootId, string targetPath, bool move, bool overwrite)
     {
-        await RequireAsync(userId, sourceRootId, p => move ? p.CanRead && p.CanDelete : p.CanRead);
+        await RequireAsync(userId, sourceRootId, p => MayTake(p, move, sourceRootId != targetRootId));
         await RequireAsync(userId, targetRootId, p => p.CanWrite);
 
         return await _jobs.CreateAsync(_db, userId, move ? JobType.Move : JobType.Copy,
             new JobPayload(sourceRootId, paths, targetRootId, targetPath, null, overwrite));
     }
+
+    /// <summary>In einem anderen Speicherort gelten andere Rechte: was dorthin geht, ist aus der Hand gegeben wie ein Download.</summary>
+    private static bool MayTake(RootPermissions rights, bool move, bool elsewhere)
+        => rights.CanRead && (!move || rights.CanDelete) && (!elsewhere || rights.CanDownload);
 
     public async Task<JobTask> EnqueueCompressAsync(
         long userId, long rootId, string[] paths, string targetPath, string targetName)
@@ -349,11 +403,34 @@ public sealed class FileOperationService
     private async Task RunTransferAsync(
         JobTask job, JobPayload payload, bool move, Func<int, int, Task> report, CancellationToken ct)
     {
-        var source = await RequireAsync(job.UserId, payload.SourceRootId, p => move ? p.CanRead && p.CanDelete : p.CanRead);
+        var source = await RequireAsync(job.UserId, payload.SourceRootId, p => MayTake(p, move, payload.SourceRootId != payload.TargetRootId));
         var target = await RequireAsync(job.UserId, payload.TargetRootId, p => p.CanWrite);
 
+        var (items, isGone) = await TransferAsync((source.Root, source.Provider), (target.Root, target.Provider), payload, move, report, ct);
+
+        foreach (var (from, to) in items)
+        {
+            await LogAsync(job.UserId, move ? "Move" : "Copy", target.Root.Id, to, from);
+        }
+
+        if (!isGone)
+        {
+            throw new StorageException("source_kept", "Something at the source changed, was added or could not be deleted; it was kept.");
+        }
+    }
+
+    /// <summary>Kopiert oder verschiebt zwischen zwei Speicherorten. Liefert, was wohin kam, und ob an der Quelle nichts davon stehen blieb.</summary>
+    public async Task<(List<(string From, string To)> Items, bool IsGone)> TransferAsync(
+        (StorageRoot Root, IStorageProvider Provider) source,
+        (StorageRoot Root, IStorageProvider Provider) target,
+        JobPayload payload,
+        bool move,
+        Func<int, int, Task> report,
+        CancellationToken ct)
+    {
         // Erst zählen, damit der Fortschritt stimmt.
-        var items = new List<(StorageEntry Entry, string TargetPath)>();
+        var items = new List<(StorageEntry Entry, string TargetPath, bool InOneStep)>();
+        var sameRoot = source.Root.Id == target.Root.Id;
 
         foreach (var path in payload.Paths)
         {
@@ -371,64 +448,128 @@ public sealed class FileOperationService
                 destination = await UniquePathAsync(target.Provider, destination, ct);
             }
 
-            if (IsInsideItself(source.Root.Id, entry.Path, target.Root.Id, destination))
+            var inOneStep = move && sameRoot && source.Provider.CanMove(entry.Path, destination);
+
+            // Ein Link, der nur seinen Platz wechselt, nimmt nichts mit: er darf auch in den Ordner, auf den er zeigt.
+            if (IsInsideItself(source.Root, entry.Path, target.Root, destination, followLinks: !(inOneStep && entry.IsSymlink)))
             {
                 throw new StorageException("target_inside_source", "The target folder is inside the source folder.");
             }
 
-            items.Add((entry, destination));
+            items.Add((entry, destination, inOneStep));
         }
 
-        var plan = new List<Func<CancellationToken, Task>>();
-        var sameRoot = source.Root.Id == target.Root.Id;
+        var plan = new TransferPlan();
+        var folders = new Dictionary<string, ILookup<string, StorageEntry>>();
 
-        // Was kopiert statt verschoben wurde, muss danach an der Quelle weg.
-        var kopiert = new List<StorageEntry>();
-
-        foreach (var (entry, destination) in items)
+        foreach (var (entry, destination, inOneStep) in items)
         {
-            if (move && sameRoot && source.Provider.CanMove(entry.Path, destination))
+            if (inOneStep)
             {
-                var from = entry.Path;
-                var to = destination;
-                plan.Add(token => source.Provider.MoveAsync(from, to, payload.Overwrite, token));
+                plan.Steps.Add(token => source.Provider.MoveAsync(entry.Path, destination, payload.Overwrite, token));
                 continue;
             }
 
-            await BuildCopyPlanAsync(source.Provider, target.Provider, entry, destination, payload.Overwrite, plan, ct);
-            kopiert.Add(entry);
+            await BuildCopyPlanAsync(source.Provider, target.Provider, move ? await ItselfAsync(entry) : entry, destination, payload.Overwrite, move, plan, ct);
         }
 
-        var total = Math.Max(1, plan.Count);
+        var total = Math.Max(1, plan.Steps.Count + plan.Taken.Count);
         var done = 0;
 
-        foreach (var step in plan)
+        foreach (var step in plan.Steps)
         {
             ct.ThrowIfCancellationRequested();
             await step(ct);
-
-            done++;
-            if (done % ProgressChunk == 0 || done == plan.Count)
-            {
-                await report(done, total);
-            }
+            await report(++done, total);
         }
 
         // Was kopiert wurde - über Speicherorte hinweg oder über Freigabegrenzen -
         // verschwindet an der Quelle erst, wenn das Kopieren durch ist.
-        if (move)
+        var isGone = await RemoveTakenAsync(source.Provider, plan.Taken, () => report(++done, total), ct);
+
+        return (items.Select(item => (item.Entry.Path, item.TargetPath)).ToList(), isGone);
+
+        // Zu einem Pfad beschreibt mancher Server das Ziel eines Links. Dass es einer ist, sagt nur die Liste - und dann bleibt, was dahinter liegt.
+        async Task<StorageEntry> ItselfAsync(StorageEntry entry)
         {
-            foreach (var entry in kopiert)
+            var parent = ParentOf(entry);
+
+            if (!folders.TryGetValue(parent, out var folder))
             {
-                await source.Provider.DeleteAsync(entry.Path, ct);
+                folders[parent] = folder = await ReadFolderAsync(source.Provider, parent, ct);
+            }
+
+            return folder[entry.Name].FirstOrDefault() is { } listed ? listed with { IsDirectory = entry.IsDirectory } : entry;
+        }
+    }
+
+    /// <summary>
+    /// Löscht an der Quelle genau das, was kopiert wurde: erst Dateien und Links, dann die Ordner von innen nach außen. False, wenn dort etwas
+    /// bleibt, weil es sich inzwischen geändert hat, dazugekommen ist oder sich nicht löschen lässt.
+    /// </summary>
+    private static async Task<bool> RemoveTakenAsync(IStorageProvider source, List<StorageEntry> taken, Func<Task> advance, CancellationToken ct)
+    {
+        var isGone = true;
+
+        foreach (var entries in taken.Where(entry => !IsFolder(entry)).GroupBy(ParentOf).SelectMany(folder => folder.Chunk(ComparedAtOnce)))
+        {
+            ILookup<string, StorageEntry>? folder = null;
+
+            foreach (var entry in entries)
+            {
+                await RemoveAsync(async () =>
+                {
+                    folder ??= await ReadFolderAsync(source, ParentOf(entry), ct);
+
+                    // Mancher FTP-Server verschweigt in der Liste Namen mit einem Punkt davor.
+                    var now = folder[entry.Name].FirstOrDefault() ?? await source.GetAsync(entry.Path, ct) ?? throw StorageException.NotFound(entry.Path);
+
+                    if (!IsUnchanged(entry, now))
+                    {
+                        return false;
+                    }
+
+                    await source.DeleteAsync(entry.Path, ct);
+                    return true;
+                });
             }
         }
 
-        foreach (var (entry, destination) in items)
+        foreach (var folder in taken.Where(IsFolder).Reverse())
         {
-            await LogAsync(job.UserId, move ? "Move" : "Copy", target.Root.Id, destination, entry.Path);
+            await RemoveAsync(() => source.DeleteEmptyDirectoryAsync(folder.Path, ct));
+        }
+
+        return isGone;
+
+        async Task RemoveAsync(Func<Task<bool>> remove)
+        {
+            ct.ThrowIfCancellationRequested();
+
+            try
+            {
+                isGone &= await remove();
+            }
+            catch (Exception exception) when (StorageFailure.CodeOf(exception) == "not_found")
+            {
+                // Das hat schon jemand anders gelöscht.
+            }
+            catch (Exception exception) when (StorageFailure.CodeOf(exception) is "locked" or "access_denied" or "read_only")
+            {
+                // Dieser eine Eintrag bleibt, etwa weil ihn jemand offen hat; für die übrigen heißt das nichts.
+                isGone = false;
+            }
+
+            await advance();
         }
     }
+
+    /// <summary>Ein Link auf einen Ordner zählt nicht: er verschwindet selbst, wie eine Datei.</summary>
+    private static bool IsFolder(StorageEntry entry) => entry is { IsDirectory: true, IsSymlink: false };
+
+    /// <summary>Von einem Link auf einen Ordner zählt nur, dass er noch einer ist.</summary>
+    private static bool IsUnchanged(StorageEntry before, StorageEntry now)
+        => before.IsDirectory ? now.IsSymlink : !now.IsDirectory && now.Size == before.Size && now.ModifiedDate == before.ModifiedDate;
 
     private async Task<string> RunCompressAsync(long userId, JobPayload payload, Func<int, int, Task> report, CancellationToken ct)
     {
@@ -440,7 +581,7 @@ public sealed class FileOperationService
 
         var archivePath = await UniquePathAsync(access.Provider, PathGuard.Combine(payload.TargetPath, name), ct);
 
-        var files = new List<(string Path, string EntryName)>();
+        var files = new List<(StorageEntry Entry, string EntryName)>();
 
         foreach (var path in payload.Paths)
         {
@@ -452,21 +593,24 @@ public sealed class FileOperationService
         var total = Math.Max(1, files.Count);
         var done = 0;
 
-        await using (var output = await access.Provider.OpenWriteAsync(archivePath, overwrite: false, ct))
-        using (var archive = new ZipArchive(output, ZipArchiveMode.Create, leaveOpen: false))
+        await _writer.WriteAsync(access.Provider, archivePath, overwrite: false, async (output, token) =>
         {
-            foreach (var (path, entryName) in files)
-            {
-                ct.ThrowIfCancellationRequested();
+            var archive = new ZipArchive(output, ZipArchiveMode.Create, leaveOpen: true);
 
-                var zipEntry = archive.CreateEntry(entryName, CompressionLevel.Optimal);
-                await using var entryStream = zipEntry.Open();
-                await using var input = await access.Provider.OpenReadAsync(path, ct);
-                await input.CopyToAsync(entryStream, ct);
+            foreach (var (entry, entryName) in files)
+            {
+                token.ThrowIfCancellationRequested();
+
+                await using var input = await access.Provider.OpenReadAsync(entry.Path, token);
+                await using var entryStream = archive.CreateEntry(entryName, CompressionLevel.Optimal).Open();
+                await CopyContentAsync(access.Provider, entry, input, entryStream, token);
 
                 await report(++done, total);
             }
-        }
+
+            // Schreibt das Inhaltsverzeichnis. Nach einem Fehler nicht: ein halbes Archiv soll nicht aussehen wie ein ganzes.
+            archive.Dispose();
+        }, ct);
 
         await LogAsync(userId, "Compress", payload.SourceRootId, archivePath);
         return archivePath;
@@ -483,10 +627,10 @@ public sealed class FileOperationService
         var folderName = FileNames.Clean(Path.GetFileNameWithoutExtension(archiveEntry.Name));
         var targetRoot = await UniquePathAsync(access.Provider, PathGuard.Combine(payload.TargetPath, folderName), ct);
 
-        await access.Provider.CreateDirectoryAsync(targetRoot, ct);
-
-        await using var stream = await access.Provider.OpenReadAsync(archivePath, ct);
+        await using var stream = await OpenArchiveAsync(access.Provider, archiveEntry, ct);
         using var archive = new ZipArchive(stream, ZipArchiveMode.Read);
+
+        await access.Provider.CreateDirectoryAsync(targetRoot, ct);
 
         var total = Math.Max(1, archive.Entries.Count);
         var done = 0;
@@ -508,14 +652,20 @@ public sealed class FileOperationService
 
             if (entry.Length == 0 && entry.FullName.EndsWith('/'))
             {
-                await access.Provider.CreateDirectoryAsync(destination, ct);
+                await CreateFolderAsync(access.Provider, destination, ct);
                 await report(++done, total);
                 continue;
             }
 
-            await using var source = entry.Open();
-            await using var output = await access.Provider.OpenWriteAsync(destination, overwrite: true, ct);
-            await source.CopyToAsync(output, ct);
+            try
+            {
+                await UnpackAsync(access.Provider, entry, destination, ct);
+            }
+            catch (StorageException exception) when (exception.Code == "conflict")
+            {
+                // Zwei Namen im Archiv können hier derselbe sein: anders zusammengesetzt, oder nur groß statt klein geschrieben.
+                await UnpackAsync(access.Provider, entry, await UniquePathAsync(access.Provider, destination, ct), ct);
+            }
 
             await report(++done, total);
         }
@@ -524,57 +674,158 @@ public sealed class FileOperationService
         return targetRoot;
     }
 
+    private async Task UnpackAsync(IStorageProvider provider, ZipArchiveEntry entry, string destination, CancellationToken ct)
+    {
+        await using var content = entry.Open();
+        await _writer.CopyAsync(provider, destination, overwrite: false, content, entry.Length, ct);
+    }
+
+    /// <summary>
+    /// ZipArchive springt im Archiv hin und her. Kann ein Strom das nicht (FTP, WebDAV), läse es ihn erst ganz in den Speicher;
+    /// darum kommt er vorher in eine Datei.
+    /// </summary>
+    private async Task<Stream> OpenArchiveAsync(IStorageProvider provider, StorageEntry entry, CancellationToken ct)
+    {
+        var stream = await provider.OpenReadAsync(entry.Path, ct);
+
+        if (stream.CanSeek)
+        {
+            return stream;
+        }
+
+        await using (stream)
+        {
+            var copy = new FileStream(Path.Combine(_paths.TempDirectory, $"{ExtractPrefix}{Guid.NewGuid():N}.zip"), FileMode.CreateNew, FileAccess.ReadWrite,
+                FileShare.None, bufferSize: 64 * 1024, FileOptions.Asynchronous | FileOptions.DeleteOnClose);
+
+            try
+            {
+                await FileWriter.CopyAllAsync(stream, copy, SizeOf(entry), ct);
+                copy.Position = 0;
+                return copy;
+            }
+            catch
+            {
+                await copy.DisposeAsync();
+                throw;
+            }
+        }
+    }
+
+    /// <summary>Beim Start: Archive, die im Zwischenspeicher liegen blieben, weil MatFile mitten im Entpacken endete.</summary>
+    public void ClearTemporary()
+    {
+        foreach (var file in Directory.EnumerateFiles(_paths.TempDirectory, ExtractPrefix + "*"))
+        {
+            try
+            {
+                File.Delete(file);
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+                _logger.LogWarning(exception, "Ein altes Archiv im Zwischenspeicher ließ sich nicht löschen: {File}", file);
+            }
+        }
+    }
+
     // ---------------------------------------------------------------- Hilfen
 
+    /// <summary>Die Schritte eines Auftrags, und was danach an der Quelle weg muss: ein Ordner steht vor seinem Inhalt.</summary>
+    private sealed class TransferPlan
+    {
+        public List<Func<CancellationToken, Task>> Steps { get; } = [];
+
+        public List<StorageEntry> Taken { get; } = [];
+    }
+
     /// <summary>Baut die Einzelschritte für das Kopieren eines Eintrags (Ordner rekursiv).</summary>
+    /// <param name="take">Danach soll der Eintrag an der Quelle weg.</param>
     private async Task BuildCopyPlanAsync(
         IStorageProvider source,
         IStorageProvider target,
         StorageEntry entry,
         string destination,
         bool overwrite,
-        List<Func<CancellationToken, Task>> plan,
+        bool take,
+        TransferPlan plan,
         CancellationToken ct)
     {
+        RequireOwnPath(entry);
+
+        if (take)
+        {
+            plan.Taken.Add(entry);
+        }
+
         if (!entry.IsDirectory)
         {
-            plan.Add(async token =>
+            plan.Steps.Add(async token =>
             {
                 await using var input = await source.OpenReadAsync(entry.Path, token);
-                await using var output = await target.OpenWriteAsync(destination, overwrite, token);
-                await input.CopyToAsync(output, token);
+                await _writer.WriteAsync(target, destination, overwrite, (output, abandon) => CopyContentAsync(source, entry, input, output, abandon), token);
             });
 
             return;
         }
 
-        plan.Add(async token =>
-        {
-            try
-            {
-                await target.CreateDirectoryAsync(destination, token);
-            }
-            catch (StorageException exception) when (exception.Code == "conflict")
-            {
-                // Zielordner existiert bereits - Inhalte werden hineinkopiert.
-            }
-        });
+        plan.Steps.Add(token => CreateFolderAsync(target, destination, token));
 
         var listing = await source.ListAsync(entry.Path, ct);
 
         foreach (var child in listing.Entries)
         {
             ct.ThrowIfCancellationRequested();
-            await BuildCopyPlanAsync(source, target, child, PathGuard.Combine(destination, child.Name), overwrite, plan, ct);
+
+            // Hinter einem Link liegt der Inhalt eines anderen Ordners; der bleibt dort, weg kommt nur der Link.
+            await BuildCopyPlanAsync(source, target, child, PathGuard.Combine(destination, child.Name), overwrite, take && !entry.IsSymlink, plan, ct);
+        }
+    }
+
+    /// <summary>Gibt es den Ordner schon, kommt der Inhalt dort hinein.</summary>
+    private static async Task CreateFolderAsync(IStorageProvider provider, string path, CancellationToken ct)
+    {
+        try
+        {
+            await provider.CreateDirectoryAsync(path, ct);
+        }
+        catch (StorageException exception) when (exception.Code == "conflict")
+        {
+        }
+    }
+
+    /// <summary>
+    /// Kopiert den Inhalt einer Datei aus einer Liste. Nach ihrer Größe noch einmal zu fragen lohnt erst, wenn weniger kam: manchen FTP-Server kostet jede
+    /// Frage eine Liste des ganzen Ordners.
+    /// </summary>
+    private static Task CopyContentAsync(IStorageProvider source, StorageEntry entry, Stream input, Stream output, CancellationToken ct)
+        => FileWriter.CopyAllAsync(input, output, SizeOf(entry), ct, async () => (await source.GetAsync(entry.Path, ct))?.Size);
+
+    /// <summary>Was in einem Ordner steht, nach Namen.</summary>
+    private static async Task<ILookup<string, StorageEntry>> ReadFolderAsync(IStorageProvider provider, string path, CancellationToken ct)
+        => (await provider.ListAsync(path, ct)).Entries.ToLookup(entry => entry.Name);
+
+    private static string ParentOf(StorageEntry entry) => PathGuard.GetParent(entry.Path) ?? string.Empty;
+
+    /// <summary>Wie viel aus einer Datei mindestens kommen muss; 0: unbekannt. Zu einem Link nennt ein FTP-Server die Länge seines Textes.</summary>
+    private static long SizeOf(StorageEntry entry) => entry.IsSymlink ? 0 : entry.Size;
+
+    /// <summary>Unter dem Pfad eines solchen Eintrags läge eine andere Datei. Ihn auszulassen fiele niemandem auf, also geht nichts davon.</summary>
+    private static void RequireOwnPath(StorageEntry entry)
+    {
+        if (!FileNames.LeadsBack(entry))
+        {
+            throw StorageException.InvalidName(entry.Name);
         }
     }
 
     private static async Task CollectFilesAsync(
-        IStorageProvider provider, StorageEntry entry, string entryName, List<(string, string)> files, CancellationToken ct)
+        IStorageProvider provider, StorageEntry entry, string entryName, List<(StorageEntry, string)> files, CancellationToken ct)
     {
+        RequireOwnPath(entry);
+
         if (!entry.IsDirectory)
         {
-            files.Add((entry.Path, entryName));
+            files.Add((entry, entryName));
             return;
         }
 
@@ -615,18 +866,22 @@ public sealed class FileOperationService
 
     private static string NameOf(string path) => path[(path.LastIndexOf('/') + 1)..];
 
-    private static bool IsInsideItself(long sourceRootId, string sourcePath, long targetRootId, string targetPath)
+    private static bool IsInsideItself(StorageRoot sourceRoot, string sourcePath, StorageRoot targetRoot, string targetPath, bool followLinks)
     {
-        if (sourceRootId != targetRootId)
-        {
-            return false;
-        }
-
         var source = PathGuard.Normalize(sourcePath);
         var target = PathGuard.Normalize(targetPath);
 
-        return target == source || target.StartsWith(source + "/", StringComparison.Ordinal);
+        if (sourceRoot.Id == targetRoot.Id && (target == source || target.StartsWith(source + "/", StringComparison.Ordinal)))
+        {
+            return true;
+        }
+
+        // Zwei Speicherorte können ineinander liegen, und ein Link führt auch innerhalb eines einzigen wieder zurück.
+        return followLinks && RealPathOf(sourceRoot, source) is { } from && RealPathOf(targetRoot, target) is { } to && PathGuard.IsInside(from, to);
     }
+
+    private static string? RealPathOf(StorageRoot root, string path)
+        => root.StorageType == StorageType.Local && PathGuard.TryResolve(root.BasePath, path, out var fullPath) ? PathGuard.RealPath(fullPath) : null;
 
     /// <summary>Protokolliert das Bearbeiten einer Textdatei im Editor.</summary>
     public Task LogEditAsync(long userId, long rootId, string path) => LogAsync(userId, "Edit", rootId, path);

@@ -44,35 +44,42 @@ export function listFrame(total, sort) {
         el('tbody'));
 }
 
+/** Was der Explorer als Zeile erkennt. Ohne das ist ein Eintrag nur zu sehen: Auswahl, Menü und Öffnen träfen eine andere Datei. */
+const rowOf = (tab, entry, role) => entry.isUnusable ? { class: '', role, 'aria-disabled': 'true' }
+    : { class: 'mf-row' + cutClass(tab, entry), role, 'aria-selected': 'false', dataset: { path: entry.path } };
+
 export function listRow(tab, entry) {
     const size = entry.isDirectory ? '' : formatSize(entry.size);
     const date = formatDate(entry.modified);
 
-    return el('tr', { class: 'mf-row' + cutClass(tab, entry), 'aria-selected': 'false', dataset: { path: entry.path } },
-        el('td', { class: 'mf-col-check' }, checkbox(entry)),
+    return el('tr', rowOf(tab, entry),
+        el('td', { class: 'mf-col-check' }, entry.isUnusable ? null : checkbox(entry)),
         el('td', { class: 'mf-col-name' }, el('div', { class: 'mf-name' },
             fileIcon(entry),
             el('span', { class: 'mf-name__text' },
                 el('span', { class: 'mf-name__label', title: entry.name, text: entry.name }),
-                // Nur auf schmalen Geräten zu sehen: dort gibt es keine weiteren Spalten.
-                el('span', { class: 'mf-name__meta', text: [size, date].filter(Boolean).join(' · ') })))),
+                entry.isUnusable ? el('span', { class: 'mf-name__hint', title: t('UnusableName'), text: t('UnusableName') })
+                    // Nur auf schmalen Geräten zu sehen: dort gibt es keine weiteren Spalten.
+                    : el('span', { class: 'mf-name__meta', text: [size, date].filter(Boolean).join(' · ') })))),
         el('td', { class: 'mf-col-size', text: size }),
         el('td', { class: 'mf-col-modified', text: date }),
         el('td', { class: 'mf-col-type', text: typeName(entry) }),
-        el('td', { class: 'mf-col-menu' }, menuButton(entry)));
+        el('td', { class: 'mf-col-menu' }, entry.isUnusable ? null : menuButton(entry)));
 }
 
 export const gridFrame = () => el('div', { class: 'mat-gallery mf-tiles', role: 'listbox', 'aria-multiselectable': 'true' });
 
 export function gridTile(tab, entry) {
-    const picture = permissions(tab).canDownload && hasThumbnail(entry);
+    const picture = !entry.isUnusable && permissions(tab).canDownload && hasThumbnail(entry);
+    const row = rowOf(tab, entry, 'option');
+    const meta = entry.isUnusable ? t('UnusableName') : entry.isDirectory ? t('Folder') : `${typeName(entry)} · ${formatSize(entry.size)}`;
 
-    return el('div', { class: 'mat-tile mf-row mf-tile' + cutClass(tab, entry), role: 'option', 'aria-selected': 'false', dataset: { path: entry.path } },
-        checkbox(entry),
+    return el('div', { ...row, class: `mat-tile mf-tile ${row.class}` },
+        entry.isUnusable ? null : checkbox(entry),
         el('div', { class: 'mat-tile__media' + (picture ? ' has-image' : '') },
             picture ? thumbnail(entry, api.previewUrl(tab.rootId, entry.path)) : fileIcon(entry)),
         el('div', { class: 'mat-tile__body' },
             el('div', { class: 'mat-tile__title', title: entry.name, text: entry.name }),
-            el('div', { class: 'mat-tile__meta', text: entry.isDirectory ? t('Folder') : `${typeName(entry)} · ${formatSize(entry.size)}` })),
-        menuButton(entry));
+            el('div', { class: 'mat-tile__meta', title: entry.isUnusable ? meta : null, text: meta })),
+        entry.isUnusable ? null : menuButton(entry));
 }

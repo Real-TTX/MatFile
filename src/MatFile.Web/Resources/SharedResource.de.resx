@@ -411,6 +411,7 @@
   <data name="Explorer.ErrorAccessDenied"><value>Für diese Aktion fehlt die Berechtigung.</value></data>
   <data name="Explorer.ErrorInvalidName"><value>Dieser Name ist nicht erlaubt.</value></data>
   <data name="Explorer.ErrorInvalidPath"><value>Dieser Pfad ist nicht erlaubt.</value></data>
+  <data name="Explorer.ErrorSourceKept"><value>Kopiert, aber an der Quelle hat sich etwas geändert, kam dazu oder ließ sich nicht löschen. Das blieb dort stehen.</value></data>
   <data name="Explorer.ErrorTargetInsideSource"><value>Der Zielordner liegt innerhalb des Quellordners.</value></data>
   <data name="Explorer.ErrorRootNotFound"><value>Der Speicherort wurde nicht gefunden.</value></data>
 
@@ -507,6 +508,8 @@
   <data name="Explorer.PreviousFile"><value>Vorherige Datei</value></data>
   <data name="Explorer.NoFolders"><value>Hier gibt es keine Ordner.</value></data>
   <data name="Explorer.NoRootsTitle"><value>Noch keine Speicherorte</value></data>
+  <data name="Explorer.OverwriteDenied"><value>„{0}“ existiert bereits, und zum Überschreiben fehlt das Recht.</value></data>
+  <data name="Explorer.UnusableName"><value>Backslash im Namen. Bitte auf dem NAS umbenennen.</value></data>
   <data name="Explorer.OverwriteAll"><value>Für alle weiteren Dateien übernehmen</value></data>
   <data name="Explorer.Skip"><value>Überspringen</value></data>
   <data name="Explorer.Remove"><value>Entfernen</value></data>

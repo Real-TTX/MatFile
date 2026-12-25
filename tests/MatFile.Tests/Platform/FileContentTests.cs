@@ -67,6 +67,36 @@ public sealed class FileContentTests : IClassFixture<MatFileFactory>, IDisposabl
     }
 
     [Fact]
+    public async Task Saving_leaves_everything_else_about_the_file_as_it_was()
+    {
+        File.WriteAllText(Path.Combine(_folder, "notiz.txt"), "alt");
+        var browser = await _site.SignedInAsync(_site.AdminId());
+        Task<HttpResponseMessage> SaveAsync(string name, string content) => browser.PutAsJsonAsync("/api/fs/text", new { rootId = _root, path = name, content });
+
+        Assert.Equal(HttpStatusCode.OK, (await SaveAsync("notiz.txt", "neu")).StatusCode);
+        Assert.Equal(["notiz.txt"], Directory.GetFileSystemEntries(_folder).Select(Path.GetFileName));
+
+        // Rechte und Links dieser Art gibt es unter Windows nicht.
+        if (OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        var file = Path.Combine(_folder, "notiz.txt");
+        const UnixFileMode mode = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.GroupRead | UnixFileMode.GroupWrite;
+        File.SetUnixFileMode(file, mode);
+        File.CreateSymbolicLink(Path.Combine(_folder, "link.txt"), "notiz.txt");
+
+        Assert.Equal(HttpStatusCode.OK, (await SaveAsync("notiz.txt", "noch neuer")).StatusCode);
+        Assert.Equal(mode, File.GetUnixFileMode(file));
+
+        // Ein Link bleibt einer: geändert wird die Datei dahinter.
+        Assert.Equal(HttpStatusCode.OK, (await SaveAsync("link.txt", "über den Link")).StatusCode);
+        Assert.Equal("notiz.txt", new FileInfo(Path.Combine(_folder, "link.txt")).LinkTarget);
+        Assert.Equal("über den Link", File.ReadAllText(file));
+    }
+
+    [Fact]
     public async Task A_large_selection_comes_as_a_form()
     {
         const int files = 1500;

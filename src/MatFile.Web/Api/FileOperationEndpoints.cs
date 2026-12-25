@@ -316,6 +316,12 @@ public static class FileOperationEndpoints
     private static async Task AddToArchiveAsync(
         ZipArchive archive, IStorageProvider provider, StorageEntry entry, string entryName, CancellationToken cancellationToken)
     {
+        // Unter diesem Pfad läge eine andere Datei: lieber bricht der Download ab, als dass sie unter dem falschen Namen darin steht.
+        if (!FileNames.LeadsBack(entry))
+        {
+            throw StorageException.InvalidName(entry.Name);
+        }
+
         if (!entry.IsDirectory)
         {
             var zipEntry = archive.CreateEntry(entryName, CompressionLevel.Optimal);

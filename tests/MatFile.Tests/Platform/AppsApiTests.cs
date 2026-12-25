@@ -628,6 +628,11 @@ public sealed partial class AppsApiTests : IClassFixture<AppsSite>, IDisposable
 
         var browser = await _site.SignedInAsync(_site.AdminId());
 
+        // Was ein Absturz mitten im Entpacken liegen ließ, räumt der nächste Start weg, sonst nichts.
+        var (left, other) = (Path.Combine(_site.DataDirectory, "temp", "extract-alt.zip"), Path.Combine(_site.DataDirectory, "temp", "anderes.zip"));
+        File.WriteAllText(left, "x");
+        File.WriteAllText(other, "x");
+
         using (Runner())
         {
             await OkAsync(await browser.PostAsJsonAsync("/api/fs/extract", new { rootId = _root, path = Decomposed("Grüße.zip"), targetPath = "" }));
@@ -639,6 +644,8 @@ public sealed partial class AppsApiTests : IClassFixture<AppsSite>, IDisposable
         }
 
         Assert.Equal("x", File.ReadAllText(Local("Grüße/Ähre/Öl.txt")));
+        Assert.Equal((false, true), (File.Exists(left), File.Exists(other)));
+        File.Delete(other);
     }
 
     [Fact]

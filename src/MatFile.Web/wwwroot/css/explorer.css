@@ -121,6 +121,7 @@ span.mf-crumb { cursor: default; }
 .mf-name { display: flex; align-items: center; gap: var(--mat-space-3); min-width: 0; }
 .mf-name__text { display: flex; flex-direction: column; min-width: 0; }
 .mf-name__label { overflow: hidden; color: var(--mat-text); font-weight: 560; text-overflow: ellipsis; }
+.mf-name__hint { overflow: hidden; color: var(--mat-text-muted); font-size: var(--mat-fs-xs); text-overflow: ellipsis; }
 .mf-name__meta { display: none; color: var(--mat-text-muted); font-size: var(--mat-fs-xs); }
 
 .mf-check { display: grid; place-items: center; min-height: 40px; cursor: pointer; }
