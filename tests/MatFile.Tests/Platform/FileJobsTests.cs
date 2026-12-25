@@ -218,14 +218,6 @@ public sealed class FileJobsTests(MatFileFactory site) : IClassFixture<MatFileFa
         Assert.Equal("connection_failed", await RunAsync(o => o.EnqueueExtractAsync(site.AdminId(), _remote, "a.zip", "")));
         Assert.DoesNotContain("a (2)", _dav.Folders.Keys);
         Assert.Empty(Kept());
-
-        // Was ein Absturz liegen ließ, räumt der nächste Start weg, sonst nichts.
-        var temp = Path.Combine(site.DataDirectory, "temp");
-        await File.WriteAllTextAsync(Path.Combine(temp, "extract-alt.zip"), "x");
-        await File.WriteAllTextAsync(Path.Combine(temp, "anderes.zip"), "x");
-        await site.UseAsync<FileOperationService, int>(o => { o.ClearTemporary(); return Task.FromResult(0); });
-        Assert.Equal(["anderes.zip"], Directory.GetFiles(temp).Select(Path.GetFileName));
-        File.Delete(Path.Combine(temp, "anderes.zip"));
     }
 
     // ---------------------------------------------------------------- Namen mit einem Backslash

@@ -24,7 +24,7 @@ public sealed class FileWriterTests
         foreach (var failure in new Exception[]
                  {
                      new StorageException("remote_error", "502 Bad Gateway"), new StorageException("connection_failed", "weg"), StorageException.Locked("a.txt"),
-                     new TimeoutException(), new HttpRequestException(), new IOException(), Ftp("421"), Ftp("450")
+                     new TimeoutException(), new HttpRequestException(), new IOException(), Ftp("421"), Ftp("450"), Ftp("552")
                  })
         {
             Assert.False(FileWriter.IsRefusal(failure), failure.Message);

@@ -246,10 +246,11 @@ public sealed class FileWriter(UploadLocks locks, ILogger<FileWriter> logger)
 
     /// <summary>
     /// Verweigert der Speicherort das wirklich? Eine Störung sieht auf den ersten Blick genauso aus, beim nächsten Mal klappt es aber.
-    /// Dass sie eine Methode nicht kennt, sagen WebDAV-Server mit 405 oder 501, FTP-Server mit einem Code ab 500.
+    /// Dass sie eine Methode nicht kennt, sagen WebDAV-Server mit 405 oder 501, FTP-Server mit einem Code ab 500 - einer davon heißt aber: kein Platz.
     /// </summary>
     public static bool IsRefusal(Exception exception) => exception switch
     {
+        _ when StorageFailure.CodeOf(exception) == "space_full" => false,
         StorageException { Code: "remote_error" } remote => remote.Message.StartsWith("405 ", StringComparison.Ordinal) || remote.Message.StartsWith("501 ", StringComparison.Ordinal),
         FtpCommandException ftp => ftp.CompletionCode.StartsWith('5'),
         _ => StorageFailure.CodeOf(exception) is "access_denied" or "read_only"
