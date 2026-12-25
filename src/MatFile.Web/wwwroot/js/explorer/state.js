@@ -111,6 +111,9 @@ export function visibleEntries(tab) {
         });
 }
 
+/** Davon die, mit denen man etwas tun kann. Der Pfad der anderen (ein Backslash im Namen) führt zu einer fremden Datei. */
+export const usableEntries = tab => visibleEntries(tab).filter(entry => !entry.isUnusable);
+
 /** Die gewählten Einträge, die man auch sieht: was gerade ausgeblendet ist, soll niemand mitlöschen. */
 export function selectedEntries(tab = activeTab()) {
     if (!isFolderTab(tab)) {
@@ -118,5 +121,5 @@ export function selectedEntries(tab = activeTab()) {
     }
 
     const isVisible = visibleIn(tab);
-    return tab.entries.filter(entry => tab.selection.has(entry.path) && isVisible(entry));
+    return tab.entries.filter(entry => tab.selection.has(entry.path) && !entry.isUnusable && isVisible(entry));
 }

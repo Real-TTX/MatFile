@@ -37,6 +37,7 @@ public sealed class SearchService
         _log = log;
     }
 
+    /// <param name="IsUnusable">Der Pfad führt zu einem anderen Eintrag (<see cref="FileNames.LeadsBack"/>).</param>
     public record SearchHit(
         string Name,
         string Path,
@@ -45,7 +46,8 @@ public sealed class SearchService
         long Size,
         DateTime Modified,
         string Preview,
-        string? Snippet);
+        string? Snippet,
+        bool IsUnusable);
 
     public record SearchSnapshot(
         string Id,
@@ -315,11 +317,11 @@ public sealed class SearchService
                 {
                     if (nameMatches)
                     {
-                        run.Add(ToHit(entry, null));
+                        run.Add(ToHit(entry, path, null));
                     }
 
                     // Symlinks werden nicht verfolgt, sonst dreht die Suche im Kreis. Und ein Name wie "a\b" führte in einen anderen Ordner.
-                    if (depth < MaxDepth && !entry.IsSymlink && entry.Path.EndsWith(entry.Name, StringComparison.Ordinal))
+                    if (depth < MaxDepth && !entry.IsSymlink && FileNames.LeadsBack(entry))
                     {
                         queue.Enqueue((entry.Path, depth + 1));
                     }
@@ -331,15 +333,15 @@ public sealed class SearchService
 
                 if (nameMatches)
                 {
-                    run.Add(ToHit(entry, null));
+                    run.Add(ToHit(entry, path, null));
                 }
-                else if (run.SearchContent && IsTextCandidate(entry))
+                else if (run.SearchContent && IsTextCandidate(entry) && FileNames.LeadsBack(entry))
                 {
                     var snippet = await FindInFileAsync(provider, entry, run.Query, token);
 
                     if (snippet is not null)
                     {
-                        run.Add(ToHit(entry, snippet));
+                        run.Add(ToHit(entry, path, snippet));
                     }
                 }
             }
@@ -352,15 +354,16 @@ public sealed class SearchService
         }
     }
 
-    private static SearchHit ToHit(StorageEntry entry, string? snippet) => new(
+    private static SearchHit ToHit(StorageEntry entry, string parentPath, string? snippet) => new(
         entry.Name,
         entry.Path,
-        PathGuard.GetParent(entry.Path) ?? string.Empty,
+        parentPath,
         entry.IsDirectory,
         entry.Size,
         entry.ModifiedDate,
         entry.IsDirectory ? "none" : PreviewPolicy.KindOf(entry.Name).ToString().ToLowerInvariant(),
-        snippet);
+        snippet,
+        !FileNames.LeadsBack(entry));
 
     /// <summary>
     /// Bilder, Videos, Ton und PDF fallen weg; alles andere wird versucht und beim

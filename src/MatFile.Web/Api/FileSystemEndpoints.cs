@@ -16,9 +16,10 @@ public static class FileSystemEndpoints
 
     public record RootResponse(long Id, string Name, string Type, string? Icon, int SortOrder, RootPermissions Permissions);
 
+    /// <param name="IsUnusable">Der Pfad führt zu einem anderen Eintrag (<see cref="FileNames.LeadsBack"/>): zeigen ja, etwas damit tun nein.</param>
     public record EntryResponse(
         string Name, string Path, bool IsDirectory, long Size, DateTime Modified,
-        bool IsHidden, bool IsSymlink, string Preview);
+        bool IsHidden, bool IsSymlink, string Preview, bool IsUnusable);
 
     public record ListResponse(
         long RootId,
@@ -129,7 +130,7 @@ public static class FileSystemEndpoints
                     access.Permissions,
                     listing.Entries.Select(e => new EntryResponse(
                         e.Name, e.Path, e.IsDirectory, e.Size, e.ModifiedDate, e.IsHidden, e.IsSymlink,
-                        e.IsDirectory ? "none" : PreviewPolicy.KindOf(e.Name).ToString().ToLowerInvariant())).ToList()));
+                        e.IsDirectory ? "none" : PreviewPolicy.KindOf(e.Name).ToString().ToLowerInvariant(), !FileNames.LeadsBack(e))).ToList()));
             }
             catch (StorageException exception)
             {

@@ -145,7 +145,7 @@ export function renderRoots() {
 
 /** Die Unterordner einer Antwort, so wie der Baum sie zeigt. */
 const foldersIn = entries => entries
-    .filter(entry => entry.isDirectory && (state.settings.showHidden || !entry.isHidden))
+    .filter(entry => entry.isDirectory && !entry.isUnusable && (state.settings.showHidden || !entry.isHidden))
     .sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' }));
 
 const folderNode = (rootId, entry) => node(rootId, entry.path, entry.name,

@@ -411,6 +411,7 @@
   <data name="Explorer.ErrorAccessDenied"><value>You do not have permission for this action.</value></data>
   <data name="Explorer.ErrorInvalidName"><value>This name is not allowed.</value></data>
   <data name="Explorer.ErrorInvalidPath"><value>This path is not allowed.</value></data>
+  <data name="Explorer.ErrorSourceKept"><value>Copied, but something at the source changed or was added. It was kept there.</value></data>
   <data name="Explorer.ErrorTargetInsideSource"><value>The target folder is inside the source folder.</value></data>
   <data name="Explorer.ErrorRootNotFound"><value>The storage location was not found.</value></data>
 
@@ -507,6 +508,8 @@
   <data name="Explorer.PreviousFile"><value>Previous file</value></data>
   <data name="Explorer.NoFolders"><value>There are no folders here.</value></data>
   <data name="Explorer.NoRootsTitle"><value>No storage locations yet</value></data>
+  <data name="Explorer.OverwriteDenied"><value>"{0}" already exists, and you do not have the right to overwrite it.</value></data>
+  <data name="Explorer.UnusableName"><value>Backslash in the name. Please rename it on the NAS.</value></data>
   <data name="Explorer.OverwriteAll"><value>Do this for all other files too</value></data>
   <data name="Explorer.Skip"><value>Skip</value></data>
   <data name="Explorer.Remove"><value>Remove</value></data>

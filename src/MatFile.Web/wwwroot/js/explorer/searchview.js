@@ -143,10 +143,12 @@ function hitRow(tab, hit) {
     return el('li', { class: 'mf-hit' },
         fileIcon(hit),
         el('div', { class: 'mf-hit__text' },
-            el('button', { type: 'button', class: 'mf-hit__name', onclick: () => tab.view.actions.open(rootId, hit) }, highlighted(hit.name, term)),
+            hit.isUnusable ? el('span', { class: 'mf-name__label' }, highlighted(hit.name, term))
+                : el('button', { type: 'button', class: 'mf-hit__name', onclick: () => tab.view.actions.open(rootId, hit) }, highlighted(hit.name, term)),
             el('span', { class: 'mf-hit__path', text: [rootName(rootId), hit.parentPath].filter(Boolean).join('/') }),
+            hit.isUnusable ? el('span', { class: 'mf-name__hint', text: t('UnusableName') }) : null,
             hit.snippet ? el('span', { class: 'mf-hit__snippet' }, highlighted(hit.snippet, term)) : null),
         el('span', { class: 'mf-hit__meta', text: [hit.isDirectory ? '' : formatSize(hit.size), formatDate(hit.modified)].filter(Boolean).join(' · ') }),
-        iconButton('folder-open', t('ShowInFolder'), () => tab.view.actions.reveal(rootId, hit), { 'data-tip-align': 'end' }));
+        hit.isUnusable ? null : iconButton('folder-open', t('ShowInFolder'), () => tab.view.actions.reveal(rootId, hit), { 'data-tip-align': 'end' }));
 }
 

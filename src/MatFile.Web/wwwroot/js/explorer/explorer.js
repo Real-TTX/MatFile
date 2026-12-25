@@ -2,7 +2,7 @@
 import { api, formatSize, errorText } from './api.js';
 import { t, el, icon, iconButton, flash, emptyState, askName, askConfirm, openDialog, openMenu, openMenuAt, closeMenu, factList } from '../ui.js';
 import {
-    state, rights, activeTab, isFolderTab, createTab, permissions, rootOf, rootName, tabTitle, fullPath, visibleEntries, selectedEntries
+    state, rights, activeTab, isFolderTab, createTab, permissions, rootOf, rootName, tabTitle, fullPath, visibleEntries, usableEntries, selectedEntries
 } from './state.js';
 import { initSidebar, renderRoots, renderBookmarks, checkOnline, highlight, addBookmark, refreshFolder, refreshBranch, refreshTree } from './sidebar.js';
 import { loadSpaces, renderOverview, updatePlace } from './overview.js';
@@ -404,7 +404,7 @@ async function reloadAndSelect(tab, rootId, folder, path) {
 
 /** Wählt einen Eintrag und zeigt ihn. Liefert null, wenn der Tab nicht mehr vorn ist oder ihn nicht hat. */
 function showEntry(tab, path) {
-    const entry = tab === activeTab() && isFolderTab(tab) && tab.entries.find(item => item.path === path);
+    const entry = tab === activeTab() && isFolderTab(tab) && entryAt(path);
 
     if (!entry) {
         return null;
@@ -490,7 +490,7 @@ async function openEntry(entry) {
 function preview(entry, edit) {
     const tab = activeTab();
     const { canDownload, canWrite } = permissions(tab);
-    const entries = visibleEntries(tab);
+    const entries = usableEntries(tab);
     // Eine eben angelegte versteckte Datei fehlt in der Liste; sonst ginge statt ihrer die erste zum Bearbeiten auf.
     openPreview(tab.rootId, entries.some(item => item.path === entry.path) ? entries : [entry], entry.path, { canDownload, canWrite, edit, onSaved: contentChanged });
 }
@@ -937,7 +937,7 @@ function startSelecting(path) {
 /** Vom Ankerpunkt bis hierher; der Anker bleibt stehen. */
 function selectRange(path) {
     const tab = activeTab();
-    const paths = visibleEntries(tab).map(entry => entry.path);
+    const paths = usableEntries(tab).map(entry => entry.path);
     const from = paths.indexOf(tab.anchor);
     const to = paths.indexOf(path);
 
@@ -953,14 +953,14 @@ function selectRange(path) {
 
 function allSelected() {
     const tab = activeTab();
-    const entries = isFolderTab(tab) ? visibleEntries(tab) : [];
+    const entries = isFolderTab(tab) ? usableEntries(tab) : [];
     return entries.length > 0 && entries.every(entry => tab.selection.has(entry.path));
 }
 
 /** Derselbe Weg hin und zurück - Haken in der Kopfzeile, Menü und Strg+A. */
 function toggleSelectAll() {
     const tab = activeTab();
-    tab.selection = new Set(allSelected() ? [] : visibleEntries(tab).map(entry => entry.path));
+    tab.selection = new Set(allSelected() ? [] : usableEntries(tab).map(entry => entry.path));
     tab.selecting = true;
     selectionChanged();
 }
@@ -974,11 +974,14 @@ function clearSelection() {
     }
 }
 
+/** Der Eintrag zu einer Zeile. Nur einer mit einem Backslash im Namen kann denselben Pfad haben, und um den geht es nie. */
+const entryAt = path => activeTab().entries.find(entry => entry.path === path && !entry.isUnusable);
+
 const rowOf = path => page.content.querySelector(`.mf-row[data-path="${CSS.escape(path)}"]`);
 
 function scrollToEntry(path) {
     if (!rowOf(path) && listed?.frame.isConnected) {
-        showEntries(listed.entries.findIndex(entry => entry.path === path) + 1);
+        showEntries(listed.entries.indexOf(entryAt(path)) + 1);
     }
 
     rowOf(path)?.scrollIntoView({ block: 'nearest' });
@@ -1089,6 +1092,12 @@ async function paste() {
     const { clipboard } = state;
 
     if (!clipboard || !permissions(tab).canWrite) {
+        return;
+    }
+
+    // In einem anderen Speicherort gelten andere Rechte: dorthin geht nur, was man auch herunterladen darf.
+    if (clipboard.rootId !== tab.rootId && !rootOf(clipboard.rootId)?.permissions.canDownload) {
+        flash(errorText('access_denied'), true);
         return;
     }
 
@@ -1311,7 +1320,7 @@ page.content?.addEventListener('mousedown', event => {
 
 page.content?.addEventListener('click', event => {
     const row = event.target.closest('.mf-row');
-    const entry = row && hasListing() && activeTab().entries.find(item => item.path === row.dataset.path);
+    const entry = row && hasListing() && entryAt(row.dataset.path);
 
     if (!entry) {
         return;
@@ -1354,7 +1363,7 @@ page.content?.addEventListener('dblclick', event => {
     const row = event.target.closest('.mf-row');
 
     if (row && pointer !== 'touch' && hasListing() && !event.target.closest('label, button')) {
-        const entry = activeTab().entries.find(item => item.path === row.dataset.path);
+        const entry = entryAt(row.dataset.path);
 
         if (entry) {
             openEntry(entry);
@@ -1378,7 +1387,7 @@ page.content?.addEventListener('contextmenu', event => {
     // Der Fokus kann noch im Kästchen einer anderen stehen, er zählt nur ohne Auswahl.
     const byKey = pointer === 'keyboard' && event.button !== 2;
     const row = byKey ? selectedRow() ?? document.activeElement.closest('.mf-row') : event.target.closest('.mf-row');
-    const entry = row && activeTab().entries.find(item => item.path === row.dataset.path);
+    const entry = row && entryAt(row.dataset.path);
 
     if (entry && !activeTab().selection.has(entry.path)) {
         selectOnly(entry.path);
@@ -1535,7 +1544,7 @@ function columnCount() {
 /** Bewegt die Auswahl um so viele Einträge; mit Umschalt wächst sie. */
 function moveSelection(step, extend) {
     const tab = activeTab();
-    const entries = visibleEntries(tab);
+    const entries = usableEntries(tab);
 
     if (entries.length === 0) {
         return;

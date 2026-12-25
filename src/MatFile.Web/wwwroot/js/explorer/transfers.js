@@ -1,6 +1,7 @@
 // Übertragungen: Uploads in Teilstücken und laufende Jobs mit Fortschritt, unten rechts in einer Karte.
 import { api, errorText } from './api.js';
 import { t, el, icon, iconButton, flash, openDialog } from '../ui.js';
+import { rootOf } from './state.js';
 
 const CHUNK = 8 * 1024 * 1024;
 
@@ -71,18 +72,18 @@ window.addEventListener('beforeunload', event => {
 let uploading = 0;
 let uploadNumber = 0;
 
-/** Fragt, was mit einer vorhandenen Datei geschehen soll. Liefert { overwrite, all }. */
-async function askOverwrite(name, more) {
+/** Fragt, was mit einer vorhandenen Datei geschehen soll; ohne das Recht, sie zu ändern, bleibt nur das Überspringen. Liefert { overwrite, all }. */
+async function askOverwrite(name, more, canReplace) {
     const all = el('input', { type: 'checkbox' });
 
     const answer = await openDialog({
-        title: t('Overwrite'),
+        title: t(canReplace ? 'Overwrite' : 'Upload'),
         icon: 'copy',
         body: el('div', { class: 'mat-form' },
-            el('p', { text: t('OverwriteQuestion', name) }),
+            el('p', { text: t(canReplace ? 'OverwriteQuestion' : 'OverwriteDenied', name) }),
             more ? el('label', { class: 'mat-check' }, all, el('span', { text: t('OverwriteAll') })) : null),
         buttons: [
-            { label: t('Overwrite'), value: 'overwrite', kind: 'primary' },
+            ...(canReplace ? [{ label: t('Overwrite'), value: 'overwrite', kind: 'primary' }] : []),
             { label: t('Skip'), value: null }
         ]
     });
@@ -153,7 +154,7 @@ export async function uploadFiles(files, folders, rootId, path) {
                     isCancelled: () => cancelled,
                     conflict: async () => {
                         if (rule === null) {
-                            const answer = await askOverwrite(file.name, index < files.length - 1);
+                            const answer = await askOverwrite(file.name, index < files.length - 1, rootOf(rootId)?.permissions.canWrite);
                             rule = answer.all ? answer.overwrite : null;
                             return answer.overwrite;
                         }
