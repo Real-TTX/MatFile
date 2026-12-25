@@ -15,8 +15,15 @@ public sealed class FileWriter(UploadLocks locks, ILogger<FileWriter> logger)
     {
         Done,
         NotThere,
+
+        /// <summary>Der Speicherort verweigert das Löschen, nicht nur gerade eben.</summary>
+        Refused,
+
         Failed
     }
+
+    /// <summary>Darf der Besitzer in seine Datei schreiben?</summary>
+    private const int OwnerWrite = 1 << 7;
 
     /// <summary>Ein Name, unter dem eine Datei neben ihrem Ziel entsteht.</summary>
     public static string HiddenName(Guid id) => $".{id:N}.matfile-part";
@@ -41,16 +48,24 @@ public sealed class FileWriter(UploadLocks locks, ILogger<FileWriter> logger)
         var output = await target.OpenWriteAsync(path, overwrite, abandon.Token);
         var counted = new CountingStream(output);
 
+        // WebDAV schickt alles erst beim Schließen. Bis dahin liegt dort nichts von uns, und den Namen kann inzwischen jemand anders genommen haben.
+        var isSentLast = target.StorageType == StorageType.WebDav;
+
         try
         {
             await write(counted, abandon.Token);
+
+            if (isSentLast && !overwrite && await target.GetAsync(path, abandon.Token) is not null)
+            {
+                throw StorageException.Conflict(path);
+            }
         }
         catch
         {
             await abandon.CancelAsync();
             await CloseQuietlyAsync(output);
 
-            if (!overwrite)
+            if (!overwrite && !isSentLast)
             {
                 await RemoveRestAsync(target, path, counted.Written, isComplete: false);
             }
@@ -70,20 +85,22 @@ public sealed class FileWriter(UploadLocks locks, ILogger<FileWriter> logger)
     }
 
     /// <summary>Kopiert alles. Kommt weniger, als es sein müsste, ist die Verbindung abgerissen - auch wenn die Bibliothek es nicht sagt.</summary>
-    public static async Task CopyAllAsync(Stream content, Stream output, long size, CancellationToken cancellationToken)
+    /// <param name="sizeNow">Fragt noch einmal nach der Größe, wenn weniger kam: die Datei kann inzwischen geschrumpft sein.</param>
+    public static async Task CopyAllAsync(
+        Stream content, Stream output, long size, CancellationToken cancellationToken, Func<Task<long?>>? sizeNow = null)
     {
         var counted = new CountingStream(output);
         await content.CopyToAsync(counted, cancellationToken);
 
-        if (counted.Written < size)
+        if (counted.Written < size && (sizeNow is null || await sizeNow() != counted.Written))
         {
             throw new StorageException("connection_failed", $"Only {counted.Written} of {size} bytes arrived.");
         }
     }
 
     /// <summary>
-    /// Nimmt den Rest einer Datei weg, die hier angefangen wurde. Liegt dort mehr, als geschickt wurde, gehört sie jemand anderem: WebDAV legt
-    /// sie erst beim Schließen an. Ist der Inhalt vollständig und ganz da, ging nur die Antwort verloren.
+    /// Nimmt den Rest einer Datei weg, die hier angefangen wurde. Liegt dort mehr, als geschickt wurde, gehört sie jemand anderem.
+    /// Ist der Inhalt vollständig und ganz da, ging nur die Antwort verloren.
     /// </summary>
     public async Task RemoveRestAsync(IStorageProvider target, string path, long sent, bool isComplete)
     {
@@ -115,7 +132,7 @@ public sealed class FileWriter(UploadLocks locks, ILogger<FileWriter> logger)
         catch (Exception exception)
         {
             logger.LogWarning(exception, "Eine unvollständige Datei blieb liegen: {Path}", path);
-            return Removal.Failed;
+            return IsRefusal(exception) ? Removal.Refused : Removal.Failed;
         }
     }
 
@@ -136,7 +153,7 @@ public sealed class FileWriter(UploadLocks locks, ILogger<FileWriter> logger)
 
     /// <summary>
     /// Ersetzt den Inhalt einer Datei. Der neue liegt erst vollständig daneben und kommt dann in einem Zug an seinen Platz: geht etwas schief,
-    /// steht dort noch der alte. Nur wo der Speicherort das verweigert, wird hineingeschrieben. Abbrechen lässt sich das nicht mehr.
+    /// steht dort noch der alte. Wo das nicht geht oder die Rechte an der Datei änderte, wird hineingeschrieben. Abbrechen lässt sich das nicht mehr.
     /// </summary>
     public async Task<StorageEntry> ReplaceAsync(IStorageProvider provider, StorageRoot root, string path, Stream content)
     {
@@ -154,29 +171,39 @@ public sealed class FileWriter(UploadLocks locks, ILogger<FileWriter> logger)
         {
             var hidden = PathGuard.Combine(PathGuard.GetParent(path), HiddenName(Guid.NewGuid()));
 
-            if (await WriteBesideAsync(provider, hidden, old, content))
+            if (await WriteBesideAsync(provider, hidden, content))
             {
-                try
+                if (old is not null && !await KeepsRightsAsync(provider, path, hidden))
                 {
-                    await provider.MoveAsync(hidden, path, overwrite: true);
-                    return await RequireArrivedAsync(provider, path, content.Length);
+                    // Dass der neue Inhalt Platz hat, steht damit fest; jetzt kommt er in die alte Datei.
+                    refused = await RemoveAsync(provider, hidden) == Removal.Refused ? Removal.Refused : null;
                 }
-                catch (Exception exception)
+                else
                 {
-                    var removal = await RemoveAsync(provider, hidden);
-
-                    // An seinem Platz, nur die Antwort ging verloren.
-                    if (removal == Removal.NotThere && await provider.GetAsync(path) is { } there && await IsWholeAsync(provider, there, content.Length))
+                    try
                     {
-                        return there;
+                        await provider.MoveAsync(hidden, path, overwrite: true);
+                        return await RequireArrivedAsync(provider, path, content.Length);
                     }
-
-                    if (!IsRefusal(exception))
+                    catch (Exception exception)
                     {
-                        throw;
-                    }
+                        var removal = await RemoveAsync(provider, hidden);
 
-                    refused = removal;
+                        // An seinem Platz, nur die Antwort ging verloren.
+                        if (removal == Removal.NotThere && await provider.GetAsync(path) is { } there && await IsWholeAsync(provider, there, content.Length))
+                        {
+                            return there;
+                        }
+
+                        if (RefusesMove(exception))
+                        {
+                            refused = removal;
+                        }
+                        else if (!await IsLinkAsync(provider, path))
+                        {
+                            throw;
+                        }
+                    }
                 }
             }
         }
@@ -187,62 +214,96 @@ public sealed class FileWriter(UploadLocks locks, ILogger<FileWriter> logger)
 
         if (refused is { } left)
         {
-            locks.RenameRefused(root, forGood: left == Removal.Failed);
+            locks.RenameRefused(root, forGood: left == Removal.Refused);
         }
 
         return entry;
     }
 
-    /// <summary>False, wenn in diesem Ordner nichts Neues entstehen darf: in die Datei selbst lässt sich dann vielleicht trotzdem schreiben.</summary>
-    private async Task<bool> WriteBesideAsync(IStorageProvider provider, string hidden, StorageEntry? old, Stream content)
+    /// <summary>
+    /// False, wenn in diesem Ordner nichts Neues entstehen darf: in die Datei selbst lässt sich dann vielleicht trotzdem schreiben. Das sagt der
+    /// Speicherort beim Öffnen, nur WebDAV erst beim Schließen. Was ein FTP-Server nach dem Inhalt meldet, ist etwas anderes: mit demselben Code
+    /// nennt IIS dort ein erschöpftes Kontingent, und dann bliebe auch von der alten Datei nur ein Rest.
+    /// </summary>
+    private async Task<bool> WriteBesideAsync(IStorageProvider provider, string hidden, Stream content)
     {
-        try
-        {
-            await CopyAsync(provider, hidden, overwrite: false, content, content.Length, CancellationToken.None);
-        }
-        catch (Exception exception) when (IsRefusal(exception))
-        {
-            return false;
-        }
+        var isOpen = false;
 
         try
         {
+            try
+            {
+                await WriteAsync(provider, hidden, overwrite: false, (output, token) =>
+                {
+                    isOpen = true;
+                    return CopyAllAsync(content, output, content.Length, token);
+                }, CancellationToken.None);
+            }
+            catch (Exception exception) when (IsRefusal(exception) && (!isOpen || provider.StorageType == StorageType.WebDav))
+            {
+                return false;
+            }
+
             await CheckArrivedAsync(provider, hidden, content.Length);
+            return true;
         }
-        catch
+        catch when (isOpen)
         {
             await RemoveAsync(provider, hidden);
             throw;
         }
-
-        if (old is not null)
-        {
-            await KeepModeAsync(provider, old.Path, hidden);
-        }
-
-        return true;
     }
 
-    /// <summary>Die neue Datei bekommt die Rechte der alten, sonst käme an sie nicht mehr heran, wer die alte lesen oder ändern durfte.</summary>
-    private async Task KeepModeAsync(IStorageProvider provider, string from, string to)
+    /// <summary>
+    /// Bleiben die Rechte dieselben, wenn die neue Datei an den Platz der alten tritt? Sie gehört dem, als der MatFile dort angemeldet ist, und bekam
+    /// ihre Rechte vom Ordner. Nur wo Besitzer und Gruppe nachweislich übereinstimmen, sperrt der Tausch niemanden aus und öffnet sie niemandem.
+    /// Eine schreibgeschützte Datei bleibt es auch hier: ob sich doch hineinschreiben lässt, entscheidet der Speicherort.
+    /// </summary>
+    private async Task<bool> KeepsRightsAsync(IStorageProvider provider, string path, string hidden)
     {
         if (provider is not IPermissionStorage storage)
         {
-            return;
+            // WebDAV kennt keine Rechte an einer Datei; an einer Freigabe (SMB) kann sie eigene haben, nur verrät sie niemand.
+            return provider.StorageType == StorageType.WebDav;
         }
 
         try
         {
-            if (await storage.GetPermissionsAsync(from) is { } permissions)
+            if (await storage.GetPermissionsAsync(path) is not { } before
+                || await storage.GetPermissionsAsync(hidden) is not { } now
+                || (before.Mode & OwnerWrite) == 0)
             {
-                await storage.SetPermissionsAsync(to, permissions.Mode);
+                return false;
             }
+
+            var isSameOwner = before is { Owner: not null, Group: not null } && (before.Owner, before.Group) == (now.Owner, now.Group);
+
+            // Läuft MatFile als root, übernimmt der lokale Speicherort beim Verschieben auch den Besitzer.
+            if (!isSameOwner && !(provider.StorageType == StorageType.Local && Environment.IsPrivilegedProcess))
+            {
+                return false;
+            }
+
+            if (now.Mode != before.Mode)
+            {
+                await storage.SetPermissionsAsync(hidden, before.Mode);
+            }
+
+            return true;
         }
         catch (Exception exception) when (StorageFailure.CodeOf(exception) is not null)
         {
-            logger.LogWarning(exception, "Die Rechte von {Path} ließen sich nicht übernehmen", from);
+            logger.LogDebug(exception, "Die Rechte von {Path} ließen sich nicht vergleichen", path);
+            return false;
         }
     }
+
+    /// <summary>
+    /// Zu einem Pfad beschreibt SFTP die Datei hinter einem Link; dass dort einer steht, sagt nur die Liste. Er kann auf einen anderen
+    /// Datenträger führen, und dorthin lässt sich nichts umbenennen.
+    /// </summary>
+    private static async Task<bool> IsLinkAsync(IStorageProvider provider, string path)
+        => (await provider.ListAsync(PathGuard.GetParent(path))).Entries.Any(entry => entry.IsSymlink && entry.Path == path);
 
     /// <summary>
     /// Verweigert der Speicherort das wirklich? Eine Störung sieht auf den ersten Blick genauso aus, beim nächsten Mal klappt es aber.
@@ -251,10 +312,19 @@ public sealed class FileWriter(UploadLocks locks, ILogger<FileWriter> logger)
     public static bool IsRefusal(Exception exception) => exception switch
     {
         _ when StorageFailure.CodeOf(exception) == "space_full" => false,
-        StorageException { Code: "remote_error" } remote => remote.Message.StartsWith("405 ", StringComparison.Ordinal) || remote.Message.StartsWith("501 ", StringComparison.Ordinal),
+        StorageException { Code: "remote_error" } => HasStatus(exception, "405", "501"),
         FtpCommandException ftp => ftp.CompletionCode.StartsWith('5'),
         _ => StorageFailure.CodeOf(exception) is "access_denied" or "read_only"
     };
+
+    /// <summary>
+    /// Verweigert er das Umbenennen? Steht vor einem WebDAV-Server ein Proxy mit TLS, passt ihm das Ziel nie: es beginnt mit "https", er selbst
+    /// spricht "http". Apache antwortet dann mit 502, nginx mit 400. Ist der Proxy wirklich gestört, scheitert danach auch das Hineinschreiben.
+    /// </summary>
+    public static bool RefusesMove(Exception exception) => IsRefusal(exception) || HasStatus(exception, "400", "502");
+
+    private static bool HasStatus(Exception exception, params string[] statuses)
+        => exception is StorageException { Code: "remote_error" } && statuses.Contains(exception.Message.Split(' ')[0]);
 
     // ---------------------------------------------------------------- Ist alles angekommen?
 

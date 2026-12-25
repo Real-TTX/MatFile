@@ -423,9 +423,9 @@ public sealed class UploadService
                     var entry = await StoreDirectlyAsync(provider, session, path);
 
                     // Eine Störung ist beim nächsten Mal vorbei.
-                    if (FileWriter.IsRefusal(exception))
+                    if (FileWriter.RefusesMove(exception))
                     {
-                        _locks.RenameRefused(root, forGood: removal == FileWriter.Removal.Failed);
+                        _locks.RenameRefused(root, forGood: removal == FileWriter.Removal.Refused);
                     }
 
                     return entry;

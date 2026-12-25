@@ -311,16 +311,24 @@ public sealed class AppsTransferTests : IAsyncLifetime
         }
 
         // Eine Störung ist keine Weigerung: die nächste Datei geht wieder den sicheren Weg.
-        _dav.Refuse = (method, _) => method == "MOVE" ? HttpStatusCode.BadGateway : null;
+        _dav.Refuse = (method, _) => method == "MOVE" ? HttpStatusCode.ServiceUnavailable : null;
         Assert.Equal(["versteckt", "a.txt"], await WritesOfAsync("a.txt"));
         Assert.Equal(["versteckt", "b.txt"], await WritesOfAsync("b.txt"));
+        Assert.Equal(["a.txt", "b.txt"], _dav.Files.Keys.Order());
 
-        _dav.Refuse = (method, _) => method == "MOVE" ? HttpStatusCode.Forbidden : null;
-        Assert.Equal(["versteckt", "c.txt"], await WritesOfAsync("c.txt"));
-        Assert.Equal(["d.txt"], await WritesOfAsync("d.txt"));
-        _site.Services.GetRequiredService<UploadLocks>().Clock = new Later(TimeSpan.FromHours(2));
-        Assert.Equal(["versteckt", "e.txt"], await WritesOfAsync("e.txt"));
-        Assert.Equal(["a.txt", "b.txt", "c.txt", "d.txt", "e.txt"], _dav.Files.Keys.Order());
+        // Mit 502 und 400 lehnen Apache und nginx hinter einem Proxy mit TLS jedes Ziel ab, auch morgen noch.
+        var hours = 0;
+        foreach (var refusal in new[] { HttpStatusCode.Forbidden, HttpStatusCode.BadGateway, HttpStatusCode.BadRequest })
+        {
+            _dav.Files.Clear();
+            _dav.Refuse = (method, _) => method == "MOVE" ? refusal : null;
+            Assert.Equal(["versteckt", "c.txt"], await WritesOfAsync("c.txt"));
+            Assert.Equal(["d.txt"], await WritesOfAsync("d.txt"));
+            _site.Services.GetRequiredService<UploadLocks>().Clock = new Later(TimeSpan.FromHours(hours += 2));
+            Assert.Equal(["versteckt", "e.txt"], await WritesOfAsync("e.txt"));
+            Assert.Equal(["c.txt", "d.txt", "e.txt"], _dav.Files.Keys.Order());
+            _site.Services.GetRequiredService<UploadLocks>().Clock = new Later(TimeSpan.FromHours(hours += 2));
+        }
     }
 
     [Theory]
@@ -416,9 +424,23 @@ public sealed class AppsTransferTests : IAsyncLifetime
         Assert.Equal((HttpStatusCode.InsufficientStorage, "space_full"), await ReplaceAsync("0123456789"));
         AssertOnly("alt");
 
-        // Der Server ist beim Tauschen gerade nicht zu erreichen.
+        // Der neue Inhalt kommt ganz an, nur die Antwort nicht: auch dann bleibt nichts davon liegen.
         _dav.HalfWrites = null;
-        _dav.Refuse = (method, _) => method == "MOVE" ? HttpStatusCode.BadGateway : null;
+        _dav.Refuse = (method, path) =>
+        {
+            if (method != "PUT")
+            {
+                return null;
+            }
+
+            _dav.Files[path] = "0123456789"u8.ToArray();
+            return HttpStatusCode.GatewayTimeout;
+        };
+        Assert.Equal((HttpStatusCode.ServiceUnavailable, "remote_error"), await ReplaceAsync("0123456789"));
+        AssertOnly("alt");
+
+        // Der Server ist beim Tauschen gerade nicht zu erreichen.
+        _dav.Refuse = (method, _) => method == "MOVE" ? HttpStatusCode.ServiceUnavailable : null;
         Assert.Equal((HttpStatusCode.ServiceUnavailable, "remote_error"), await ReplaceAsync("0123456789"));
         AssertOnly("alt");
 
@@ -433,6 +455,15 @@ public sealed class AppsTransferTests : IAsyncLifetime
         _dav.Refuse = (method, path) => method == "PUT" && IsHidden(path) ? HttpStatusCode.Forbidden : null;
         Assert.Equal(HttpStatusCode.OK, (await ReplaceAsync("neu")).Status);
         AssertOnly("neu");
+
+        // Oder der Server benennt nie um, weil vor ihm ein Proxy mit TLS steht.
+        foreach (var (hours, refusal) in new[] { (0, HttpStatusCode.BadGateway), (2, HttpStatusCode.BadRequest) })
+        {
+            _site.Services.GetRequiredService<UploadLocks>().Clock = new Later(TimeSpan.FromHours(hours));
+            _dav.Refuse = (method, _) => method == "MOVE" ? refusal : null;
+            Assert.Equal(HttpStatusCode.OK, (await ReplaceAsync($"{refusal}")).Status);
+            AssertOnly($"{refusal}");
+        }
     }
 
     [Fact]

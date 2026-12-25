@@ -442,6 +442,9 @@ Commits und PRs laufen ausschließlich unter **Matthias Schmoldt** — keine Co-
 - **Rechte am Speicherort**: für neue Dateien genügt `CanUpload`, eine vorhandene ersetzen darf nur, wer auch
   `CanWrite` hat. Kopieren und Verschieben in einen anderen Speicherort setzt an der Quelle `CanDownload`
   voraus, sonst käme der Inhalt auf diesem Weg heraus; innerhalb eines Speicherorts genügt `CanRead`.
+- **Eine Datei ersetzen**: der neue Inhalt liegt erst vollständig unter einem versteckten Namen daneben. An den Platz der
+  alten tritt er nur, wenn Besitzer, Gruppe und Rechte dabei gleich bleiben. Sonst - und bei SMB immer, weil dort niemand
+  die NTFS-Rechte einer Datei nennt - wird danach in die alte Datei hineingeschrieben.
 - **Zugriffsrechte** stehen im Eigenschaftenblatt, sobald der Provider `IPermissionStorage`
   anbietet: lokal über `File.GetUnixFileMode`/`SetUnixFileMode` (unter Windows gibt es sie
   nicht), SFTP über `ChangePermissions`, FTP über `SITE CHMOD` - und auch nur, wenn der
