@@ -7,12 +7,13 @@ namespace MatFile.Tests.Fixtures;
 
 /// <summary>
 /// Eine SMB-Freigabe im Speicher, mit den Antworten eines Windows-Servers: Groß- und Kleinschreibung zählt nicht, eine Junction wird auf dem
-/// Server aufgelöst, und was ein anderes Programm offen hat (<see cref="InUse"/>), lässt sich nur ansehen. Mit <see cref="Answer"/> antwortet
-/// sie auf einen Aufruf, was echte Server nur an schlechten Tagen sagen.
+/// Server aufgelöst, und was ein anderes Programm offen hat (<see cref="InUse"/>) oder dem Konto verschlossen ist (<see cref="Closed"/>), lässt sich
+/// nur ansehen. Mit <see cref="Answer"/> antwortet sie auf einen Aufruf, was echte Server nur an schlechten Tagen sagen.
 /// </summary>
 internal sealed class FakeSmbServer : ISMBClient, ISMBFileStore
 {
-    public sealed record Entry(FileAttributes Attributes, byte[] Content, string? LeadsTo = null);
+    /// <param name="Tag">Die Art eines Eintrags mit ReparsePoint.</param>
+    public sealed record Entry(FileAttributes Attributes, byte[] Content, string? LeadsTo = null, uint Tag = 0);
 
     public sealed record Opened(string Path, AccessMask Access, ShareAccess Share, CreateDisposition Disposition, CreateOptions Options);
 
@@ -20,6 +21,8 @@ internal sealed class FakeSmbServer : ISMBClient, ISMBFileStore
     public Dictionary<string, Entry> Entries { get; } = new(StringComparer.OrdinalIgnoreCase);
 
     public HashSet<string> InUse { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+    public HashSet<string> Closed { get; } = new(StringComparer.OrdinalIgnoreCase);
 
     public List<string> Shares { get; } = ["Daten"];
 
@@ -42,15 +45,29 @@ internal sealed class FakeSmbServer : ISMBClient, ISMBFileStore
         return this;
     }
 
-    public FakeSmbServer Folder(string path, FileAttributes attributes = FileAttributes.Directory)
+    public FakeSmbServer Folder(string path)
     {
-        Entries[path] = new(attributes, []);
+        Entries[path] = new(FileAttributes.Directory, []);
+        return this;
+    }
+
+    /// <summary>Ein richtiger Ordner, der auch das Kennzeichen trägt, wie einer von OneDrive.</summary>
+    public FakeSmbServer CloudFolder(string path)
+    {
+        Entries[path] = new(FileAttributes.Directory | FileAttributes.ReparsePoint, [], Tag: 0x9000001A);
         return this;
     }
 
     public FakeSmbServer Junction(string path, string target)
     {
-        Entries[path] = new(FileAttributes.Directory | FileAttributes.ReparsePoint, [], target);
+        Entries[path] = new(FileAttributes.Directory | FileAttributes.ReparsePoint, [], target, 0xA0000003);
+        return this;
+    }
+
+    /// <summary>Ein Link, der selbst wie eine Datei aussieht: das Kennzeichen setzt nicht jeder Server.</summary>
+    public FakeSmbServer PlainLink(string path, string target)
+    {
+        Entries[path] = new(FileAttributes.Normal, [], target);
         return this;
     }
 
@@ -125,9 +142,10 @@ internal sealed class FakeSmbServer : ISMBClient, ISMBFileStore
         {
             return NTStatus.STATUS_NOT_A_DIRECTORY;
         }
-        else if (InUse.Contains(real) && (desiredAccess & ~AccessMask.SYNCHRONIZE) != (AccessMask)FileAccessMask.FILE_READ_ATTRIBUTES)
+        else if ((InUse.Contains(real) || Closed.Contains(real))
+                 && (desiredAccess & ~AccessMask.SYNCHRONIZE) != (AccessMask)FileAccessMask.FILE_READ_ATTRIBUTES)
         {
-            return NTStatus.STATUS_SHARING_VIOLATION;
+            return InUse.Contains(real) ? NTStatus.STATUS_SHARING_VIOLATION : NTStatus.STATUS_ACCESS_DENIED;
         }
         else if (createDisposition == CreateDisposition.FILE_OVERWRITE_IF)
         {
@@ -186,12 +204,14 @@ internal sealed class FakeSmbServer : ISMBClient, ISMBFileStore
             return status;
         }
 
-        result.Add(new FileDirectoryInformation { FileName = ".", FileAttributes = FileAttributes.Directory });
-        result.Add(new FileDirectoryInformation { FileName = "..", FileAttributes = FileAttributes.Directory });
-        result.AddRange(ChildrenOf((string)handle).Select(path => new FileDirectoryInformation
+        result.Add(new FileFullDirectoryInformation { FileName = ".", FileAttributes = FileAttributes.Directory });
+        result.Add(new FileFullDirectoryInformation { FileName = "..", FileAttributes = FileAttributes.Directory });
+        result.AddRange(ChildrenOf((string)handle).Select(path => new FileFullDirectoryInformation
         {
             FileName = path[(path.LastIndexOf('\\') + 1)..],
             FileAttributes = Entries[path].Attributes,
+            // Ohne Kennzeichen steht hier die Länge der erweiterten Attribute, und die darf beliebig aussehen.
+            EaSize = Entries[path].Attributes.HasFlag(FileAttributes.ReparsePoint) ? Entries[path].Tag : uint.MaxValue,
             EndOfFile = Entries[path].Content.Length,
             LastWriteTime = DateTime.UnixEpoch
         }));
@@ -210,9 +230,12 @@ internal sealed class FakeSmbServer : ISMBClient, ISMBFileStore
 
         var entry = Entries.GetValueOrDefault((string)handle) ?? new Entry(FileAttributes.Directory, []);
 
-        result = informationClass == FileInformationClass.FileBasicInformation
-            ? new FileBasicInformation { FileAttributes = entry.Attributes, LastWriteTime = new SetFileTime(DateTime.UnixEpoch) }
-            : new FileStandardInformation { EndOfFile = entry.Content.Length };
+        result = informationClass switch
+        {
+            FileInformationClass.FileBasicInformation => new FileBasicInformation { FileAttributes = entry.Attributes, LastWriteTime = new SetFileTime(DateTime.UnixEpoch) },
+            FileInformationClass.FileAttributeTagInformation => new FileAttributeTagInformation { FileAttributes = entry.Attributes, ReparsePointTag = entry.Tag },
+            _ => new FileStandardInformation { EndOfFile = entry.Content.Length }
+        };
 
         return NTStatus.STATUS_SUCCESS;
     }
@@ -238,6 +261,19 @@ internal sealed class FakeSmbServer : ISMBClient, ISMBFileStore
         }
 
         Entries.Remove(path);
+        return NTStatus.STATUS_SUCCESS;
+    }
+
+    public NTStatus GetFileSystemInformation(out FileSystemInformation? result, FileSystemInformationClass informationClass)
+    {
+        result = null;
+
+        if (Ask("Space", "") is { } status)
+        {
+            return status;
+        }
+
+        result = new FileFsFullSizeInformation { TotalAllocationUnits = 100, CallerAvailableAllocationUnits = 40, SectorsPerAllocationUnit = 8, BytesPerSector = 512 };
         return NTStatus.STATUS_SUCCESS;
     }
 
@@ -295,7 +331,6 @@ internal sealed class FakeSmbServer : ISMBClient, ISMBFileStore
     public NTStatus FlushFileBuffers(object handle) => throw new NotSupportedException();
     public NTStatus LockFile(object handle, long byteOffset, long length, bool exclusiveLock) => throw new NotSupportedException();
     public NTStatus UnlockFile(object handle, long byteOffset, long length) => throw new NotSupportedException();
-    public NTStatus GetFileSystemInformation(out FileSystemInformation result, FileSystemInformationClass informationClass) => throw new NotSupportedException();
     public NTStatus SetFileSystemInformation(FileSystemInformation information) => throw new NotSupportedException();
     public NTStatus GetSecurityInformation(out SecurityDescriptor result, object handle, SecurityInformation securityInformation) => throw new NotSupportedException();
     public NTStatus SetSecurityInformation(object handle, SecurityInformation securityInformation, SecurityDescriptor securityDescriptor) => throw new NotSupportedException();

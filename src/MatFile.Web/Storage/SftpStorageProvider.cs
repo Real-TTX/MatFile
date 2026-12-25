@@ -134,15 +134,21 @@ public sealed class SftpStorageProvider : IStorageProvider, IPermissionStorage, 
         return full;
     }
 
-    public Task<bool> IsAvailableAsync(CancellationToken cancellationToken = default)
+    /// <summary>
+    /// Auf einem eigenen Thread: so kann, wer fragt, früher aufgeben als SSH.NET - die Übersicht aller Speicherorte stünde sonst bei jedem
+    /// stummen Server bis zur Grenze still.
+    /// </summary>
+    public Task<bool> IsAvailableAsync(CancellationToken cancellationToken = default) => Task.Run(IsAvailable, cancellationToken);
+
+    private bool IsAvailable()
     {
         try
         {
-            return Task.FromResult(Use(client => client.Exists(_basePath.Length == 0 ? "/" : _basePath)));
+            return Use(client => client.Exists(_basePath.Length == 0 ? "/" : _basePath));
         }
         catch (StorageException)
         {
-            return Task.FromResult(false);
+            return false;
         }
     }
 
@@ -179,9 +185,7 @@ public sealed class SftpStorageProvider : IStorageProvider, IPermissionStorage, 
     public Task<StorageEntry?> GetAsync(string relativePath, CancellationToken cancellationToken = default)
     {
         var normalized = PathGuard.Normalize(relativePath);
-        var remote = Resolve(normalized);
-
-        return Task.FromResult(Use(client => client.Exists(remote) ? ToEntry(client.Get(remote), normalized, NameOf(normalized)) : null));
+        return Task.FromResult(Use(client => Look(client, normalized)));
     }
 
     public Task<Stream> OpenReadAsync(string relativePath, long start, CancellationToken cancellationToken = default)
@@ -256,10 +260,9 @@ public sealed class SftpStorageProvider : IStorageProvider, IPermissionStorage, 
         return Task.FromResult(Use(client =>
         {
             var entry = Move(client, normalized, targetPath, overwrite: false);
-            var target = Resolve(targetPath);
 
             // Ein Link ins Leere lässt sich umbenennen, aber nicht nachsehen.
-            return ToEntry(client.Exists(target) ? client.Get(target) : entry, targetPath, newName);
+            return Look(client, targetPath) ?? ToEntry(entry, targetPath, newName);
         }));
     }
 
@@ -447,21 +450,22 @@ public sealed class SftpStorageProvider : IStorageProvider, IPermissionStorage, 
 
     // ---------------------------------------------------------------- Platz
 
-    public Task<StorageSpace?> GetSpaceAsync(CancellationToken cancellationToken = default)
+    /// <summary>Wie <see cref="IsAvailableAsync"/> auf einem eigenen Thread.</summary>
+    public Task<StorageSpace?> GetSpaceAsync(CancellationToken cancellationToken = default) => Task.Run(GetSpace, cancellationToken);
+
+    private StorageSpace? GetSpace()
     {
         try
         {
             var info = Use(client => client.GetStatus(_basePath.Length == 0 ? "/" : _basePath));
             var block = (long)info.BlockSize;
 
-            return Task.FromResult<StorageSpace?>(new StorageSpace(
-                (long)info.TotalBlocks * block,
-                (long)info.AvailableBlocks * block));
+            return new StorageSpace((long)info.TotalBlocks * block, (long)info.AvailableBlocks * block);
         }
         catch (Exception exception) when (exception is SshException or NotSupportedException)
         {
             // Nicht jeder Server beantwortet statvfs.
-            return Task.FromResult<StorageSpace?>(null);
+            return null;
         }
     }
 
@@ -513,6 +517,26 @@ public sealed class SftpStorageProvider : IStorageProvider, IPermissionStorage, 
 
     // ---------------------------------------------------------------- Hilfen
 
+    /// <summary>Was unter einem Pfad steht. Hinter einem Link ist es das, wohin er führt; dass er einer ist, sagt nur der Pfad, der herauskommt.</summary>
+    private StorageEntry? Look(SftpClient client, string normalized)
+    {
+        try
+        {
+            var file = client.Get(Resolve(normalized));
+            var entry = ToEntry(file, normalized, NameOf(normalized));
+
+            return normalized.Length > 0 && !IsInPlace(client, file, normalized) ? entry with { IsSymlink = true } : entry;
+        }
+        catch (SftpPathNotFoundException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>Führt der Pfad dorthin, wo er steht? Dann ist er kein Link.</summary>
+    private bool IsInPlace(SftpClient client, ISftpFile file, string normalized)
+        => file.FullName == $"{client.Get(Resolve(PathGuard.GetParent(normalized))).FullName.TrimEnd('/')}/{NameOf(normalized)}";
+
     /// <summary>
     /// Der Eintrag selbst, auch wenn er ein Link ist. Wo SSH.NET einen Pfad bekommt, folgt es ihm bis ans Ziel: löschen oder
     /// umbenennen träfe dann, worauf der Link zeigt. Nur was aus einer Liste kommt, trägt noch den eigenen Pfad.
@@ -521,22 +545,19 @@ public sealed class SftpStorageProvider : IStorageProvider, IPermissionStorage, 
     {
         var folder = Resolve(PathGuard.GetParent(normalized));
         var remote = Resolve(normalized);
-        var name = NameOf(normalized);
 
         if (normalized.Length == 0 || !client.Exists(folder))
         {
             return null;
         }
 
-        // Führt der Pfad dorthin, wo er steht, ist er kein Link. Das spart die Liste eines Ordners mit Tausenden Dateien.
-        if (client.Exists(remote)
-            && client.Get(remote) is var entry
-            && entry.FullName == $"{client.Get(folder).FullName.TrimEnd('/')}/{name}")
+        // Das spart die Liste eines Ordners mit Tausenden Dateien.
+        if (client.Exists(remote) && client.Get(remote) is var entry && IsInPlace(client, entry, normalized))
         {
             return entry;
         }
 
-        return client.ListDirectory(folder).FirstOrDefault(file => file.Name == name);
+        return client.ListDirectory(folder).FirstOrDefault(file => file.Name == NameOf(normalized));
     }
 
     private bool Remove(SftpClient client, string normalized)

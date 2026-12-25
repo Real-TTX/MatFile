@@ -105,6 +105,46 @@ public sealed class SftpStorageTests : IAsyncDisposable
         Assert.Equal("von jemand anderem", _server.ContentOf("/a.txt"));
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Whoever_asks_a_silent_server_can_give_up_before_the_library_does(bool askForSpace)
+    {
+        using var answers = new ManualResetEventSlim();
+        _server.Answer = (_, _) => answers.Wait(TimeSpan.FromSeconds(10)) ? null : ScriptedSftpServer.Failure;
+        var storage = Storage();
+
+        Task call = askForSpace ? ((IStorageSpace)storage).GetSpaceAsync() : storage.IsAvailableAsync();
+        Assert.False(call.IsCompleted);
+
+        answers.Set();
+        await call;
+        Assert.True(await storage.IsAvailableAsync());
+    }
+
+    [Fact]
+    public async Task A_link_is_one_in_the_list_and_on_its_own()
+    {
+        _server.Folder("/Archiv").File("/Archiv/2026.txt", "wichtig")
+            .Link("/Aktuell", "/Archiv").Link("/zeiger.txt", "/Archiv/2026.txt").Link("/leer", "/fehlt");
+        var storage = Storage();
+
+        Assert.Equal(["Aktuell", "leer", "zeiger.txt"], (await storage.ListAsync("")).Entries.Where(entry => entry.IsSymlink).Select(entry => entry.Name));
+
+        var folder = await storage.GetAsync("Aktuell");
+        var file = await storage.GetAsync("zeiger.txt");
+        Assert.Equal((true, true), (folder!.IsDirectory, folder.IsSymlink));
+        Assert.Equal((false, true, 7), (file!.IsDirectory, file.IsSymlink, file.Size));
+        Assert.Null(await storage.GetAsync("leer"));
+
+        // Was dahinter liegt, ist keiner.
+        Assert.False((await storage.GetAsync("Aktuell/2026.txt"))!.IsSymlink);
+        Assert.False((await storage.GetAsync("Archiv"))!.IsSymlink);
+        Assert.False((await storage.GetAsync(""))!.IsSymlink);
+
+        Assert.True((await storage.RenameAsync("Aktuell", "Jetzt")).IsSymlink);
+    }
+
     // ---------------------------------------------------------------- Verschieben
 
     [Theory]

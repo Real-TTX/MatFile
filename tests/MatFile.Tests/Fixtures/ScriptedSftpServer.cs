@@ -363,7 +363,7 @@ internal sealed class ScriptedSftpServer : IAsyncDisposable
                 13 => Change(id, "remove", subject, () => server.Remove(subject, folder: false)),
                 14 => Change(id, "mkdir", subject, () => server.Entries.TryAdd(server.PlaceOf(subject), new(null)) ? Ok : Failure),
                 15 => Change(id, "rmdir", subject, () => server.Remove(subject, folder: true)),
-                16 => server.RealPath(subject) is { } real ? Names(id, [real]) : Status(id, NotFound),
+                16 => Status(id, Ask("realpath", subject)) ?? (server.RealPath(subject) is { } real ? Names(id, [real]) : Status(id, NotFound)),
                 18 => Rename(id, "rename", subject, request.Text()),
                 200 when subject == "posix-rename@openssh.com" => Rename(id, "posix-rename", request.Text(), request.Text()),
                 _ => Status(id, Unsupported)

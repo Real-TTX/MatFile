@@ -354,12 +354,15 @@ public sealed class SmbStorageProvider : IStorageProvider, IStorageSpace
 
     // ---------------------------------------------------------------- Platz
 
-    public Task<StorageSpace?> GetSpaceAsync(CancellationToken cancellationToken = default)
+    /// <summary>Wie <see cref="IsAvailableAsync"/> auf einem eigenen Thread.</summary>
+    public Task<StorageSpace?> GetSpaceAsync(CancellationToken cancellationToken = default) => Task.Run(GetSpace, cancellationToken);
+
+    private StorageSpace? GetSpace()
     {
         // Im Servermodus gehört der Platz zu einer Freigabe, nicht zum Server.
         if (ServerMode)
         {
-            return Task.FromResult<StorageSpace?>(null);
+            return null;
         }
 
         using var session = Connect(string.Empty);
@@ -369,19 +372,23 @@ public sealed class SmbStorageProvider : IStorageProvider, IStorageSpace
 
         if (status != NTStatus.STATUS_SUCCESS || info is not FileFsFullSizeInformation size)
         {
-            return Task.FromResult<StorageSpace?>(null);
+            return null;
         }
 
         var unit = (long)size.SectorsPerAllocationUnit * size.BytesPerSector;
 
-        return Task.FromResult<StorageSpace?>(new StorageSpace(
-            size.TotalAllocationUnits * unit,
-            size.CallerAvailableAllocationUnits * unit));
+        return new StorageSpace(size.TotalAllocationUnits * unit, size.CallerAvailableAllocationUnits * unit);
     }
 
     // ---------------------------------------------------------------- Lesen
 
-    public Task<bool> IsAvailableAsync(CancellationToken cancellationToken = default)
+    /// <summary>
+    /// SMBLibrary kennt nur Aufrufe, die warten. Auf einem eigenen Thread kann, wer fragt, früher aufgeben als sie - die Übersicht aller
+    /// Speicherorte stünde sonst bei jedem stummen Server bis zur Grenze still.
+    /// </summary>
+    public Task<bool> IsAvailableAsync(CancellationToken cancellationToken = default) => Task.Run(IsAvailable, cancellationToken);
+
+    private bool IsAvailable()
     {
         try
         {
@@ -389,28 +396,34 @@ public sealed class SmbStorageProvider : IStorageProvider, IStorageSpace
             if (ServerMode)
             {
                 using var login = new Session(_login());
-                return Task.FromResult(true);
+                return true;
             }
 
+            // So geöffnet wie für die Liste: bloß nachsehen darf auch, wem der Ordner verschlossen ist.
             using var session = Connect(string.Empty);
-            return Task.FromResult(Look(session, string.Empty) is not null);
+            session.CloseQuietly(OpenFolder(session, string.Empty));
+            return true;
         }
         catch (StorageException)
         {
-            return Task.FromResult(false);
+            return false;
         }
     }
 
     /// <summary>Was der Server über einen Eintrag sagt.</summary>
-    private sealed record Found(FileAttributes Attributes, long Size, DateTime Modified)
+    private sealed record Found(FileAttributes Attributes, long Size, DateTime Modified, bool IsLink)
     {
         public bool IsDirectory => Attributes.HasFlag(FileAttributes.Directory);
     }
 
     /// <summary>
-    /// Ein Ordner, der woandershin führt (Junction). Bei einer Datei heißt ReparsePoint das nicht: so liegen auch deduplizierte Dateien da.
+    /// Führt ein Eintrag mit dem Kennzeichen ReparsePoint woandershin? Das sagt erst seine Art: Junctions und symbolische Links haben darin
+    /// dieses Bit, DFS-Ordner, Ordner von OneDrive und deduplizierte Dateien nicht.
     /// </summary>
-    private static bool IsLink(FileAttributes attributes) => attributes.HasFlag(FileAttributes.Directory | FileAttributes.ReparsePoint);
+    private static bool IsLink(uint tag) => (tag & 0x20000000) != 0;
+
+    /// <summary>Ein Ordner, der vielleicht woandershin führt. Zum Löschen genügt das: was stimmt, zeigt der Versuch.</summary>
+    private static bool IsMarkedFolder(FileAttributes attributes) => attributes.HasFlag(FileAttributes.Directory | FileAttributes.ReparsePoint);
 
     /// <summary>Sieht nach, was unter einem Namen steht. Null nur, wenn es ihn wirklich nicht gibt - jede andere Antwort ist ein Fehler, keine Lücke.</summary>
     /// <param name="itself">Bei einem Link er selbst statt dessen, wohin er führt.</param>
@@ -432,7 +445,10 @@ public sealed class SmbStorageProvider : IStorageProvider, IStorageSpace
             var standard = session.Describe<FileStandardInformation>(handle, FileInformationClass.FileStandardInformation, path);
             var isDirectory = basic.FileAttributes.HasFlag(FileAttributes.Directory);
 
-            return new Found(basic.FileAttributes, isDirectory ? 0 : standard.EndOfFile, basic.LastWriteTime.Time ?? DateTime.UtcNow);
+            var isLink = basic.FileAttributes.HasFlag(FileAttributes.ReparsePoint)
+                && IsLink(session.Describe<FileAttributeTagInformation>(handle, FileInformationClass.FileAttributeTagInformation, path).ReparsePointTag);
+
+            return new Found(basic.FileAttributes, isDirectory ? 0 : standard.EndOfFile, basic.LastWriteTime.Time ?? DateTime.UtcNow, isLink);
         }
         finally
         {
@@ -473,7 +489,8 @@ public sealed class SmbStorageProvider : IStorageProvider, IStorageSpace
                 isDirectory ? 0 : file.EndOfFile,
                 file.LastWriteTime,
                 file.FileName.StartsWith('.'),
-                IsLink(file.FileAttributes)));
+                // Mit dem Kennzeichen steht hier die Art, sonst die Länge der erweiterten Attribute.
+                file.FileAttributes.HasFlag(FileAttributes.ReparsePoint) && IsLink(file.EaSize)));
         }
 
         var sorted = entries
@@ -484,22 +501,30 @@ public sealed class SmbStorageProvider : IStorageProvider, IStorageSpace
         return Task.FromResult(new StorageListing(normalized, PathGuard.GetParent(normalized), sorted));
     }
 
-    private List<FileDirectoryInformation> Children(Session session, string path)
+    /// <summary>Öffnet einen Ordner, um seinen Inhalt zu lesen.</summary>
+    private object OpenFolder(Session session, string path)
     {
         Check(session.Open(out var handle, Resolve(path), AccessMask.GENERIC_READ, SharedWithAll,
             CreateDisposition.FILE_OPEN, CreateOptions.FILE_DIRECTORY_FILE), path);
 
+        return handle;
+    }
+
+    private List<FileFullDirectoryInformation> Children(Session session, string path)
+    {
+        var handle = OpenFolder(session, path);
+
         try
         {
             List<QueryDirectoryFileInformation> files = [];
-            var status = session.Ask(() => session.Store.QueryDirectory(out files, handle, "*", FileInformationClass.FileDirectoryInformation));
+            var status = session.Ask(() => session.Store.QueryDirectory(out files, handle, "*", FileInformationClass.FileFullDirectoryInformation));
 
             if (status != NTStatus.STATUS_NO_MORE_FILES)
             {
                 Check(status, path);
             }
 
-            return files.OfType<FileDirectoryInformation>().Where(file => file.FileName is not ("." or "..")).ToList();
+            return files.OfType<FileFullDirectoryInformation>().Where(file => file.FileName is not ("." or "..")).ToList();
         }
         finally
         {
@@ -534,13 +559,16 @@ public sealed class SmbStorageProvider : IStorageProvider, IStorageSpace
             return Task.FromResult<StorageEntry?>(null);
         }
 
-        return Task.FromResult<StorageEntry?>(ToEntry(found, normalized));
+        // Bei einem Link war das schon der Ordner dahinter. Dass er einer ist, sagt nur er selbst; steht dort gar kein Ordner, ist er es auch.
+        var isLink = found.IsDirectory && Look(session, normalized, itself: true) is { } itself && (itself.IsLink || !itself.IsDirectory);
+
+        return Task.FromResult<StorageEntry?>(ToEntry(found with { IsLink = isLink }, normalized));
     }
 
     private static StorageEntry ToEntry(Found found, string normalized)
     {
         var name = normalized[(normalized.LastIndexOf('/') + 1)..];
-        return new StorageEntry(name, normalized, found.IsDirectory, found.Size, found.Modified, name.StartsWith('.'));
+        return new StorageEntry(name, normalized, found.IsDirectory, found.Size, found.Modified, name.StartsWith('.'), found.IsLink);
     }
 
     public Task<Stream> OpenReadAsync(string relativePath, long start, CancellationToken cancellationToken = default)
@@ -739,7 +767,7 @@ public sealed class SmbStorageProvider : IStorageProvider, IStorageSpace
         }
 
         // Eine Junction ist selbst immer leer; hier zählt, was dahinter zu sehen ist.
-        if (IsLink(found.Attributes) && Children(session, normalized).Count > 0)
+        if (IsMarkedFolder(found.Attributes) && Children(session, normalized).Count > 0)
         {
             return Task.FromResult(false);
         }
@@ -771,7 +799,7 @@ public sealed class SmbStorageProvider : IStorageProvider, IStorageSpace
 
         // Eine Junction geht selbst weg, und was dahinter liegt, bleibt. Nur wenn sie dem Server "nicht leer" ist, war es doch ein richtiger
         // Ordner: das Kennzeichen tragen auch die von OneDrive.
-        if (IsLink(attributes) && TryRemove(session, path, isDirectory))
+        if (IsMarkedFolder(attributes) && TryRemove(session, path, isDirectory))
         {
             return;
         }

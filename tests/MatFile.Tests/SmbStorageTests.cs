@@ -2,7 +2,6 @@ using MatFile.Tests.Fixtures;
 using MatFile.Web.Data;
 using MatFile.Web.Storage;
 using SMBLibrary;
-using FileAttributes = SMBLibrary.FileAttributes;
 
 namespace MatFile.Tests;
 
@@ -159,6 +158,80 @@ public sealed class SmbStorageTests
         Assert.Equal("space_full", await CodeOf(() => WriteAsync(Storage(), "b.txt", "inhalt", overwrite: false)));
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Whoever_asks_a_silent_server_can_give_up_before_the_library_does(bool askForSpace)
+    {
+        using var answers = new ManualResetEventSlim();
+        _server.Answer = (_, _) => answers.Wait(TimeSpan.FromSeconds(10)) ? null : NTStatus.STATUS_IO_TIMEOUT;
+        var storage = Storage();
+
+        Task call = askForSpace ? ((IStorageSpace)storage).GetSpaceAsync() : storage.IsAvailableAsync();
+        Assert.False(call.IsCompleted);
+
+        answers.Set();
+        await call;
+        Assert.True(await storage.IsAvailableAsync());
+        Assert.Equal(new StorageSpace(409_600, 163_840), await ((IStorageSpace)storage).GetSpaceAsync());
+    }
+
+    [Fact]
+    public async Task A_location_whose_folder_the_account_may_not_open_is_not_available()
+    {
+        _server.Folder("Leitung").Folder("Alle").File("liste.txt").Closed.Add("Leitung");
+
+        Assert.Equal("access_denied", await CodeOf(() => Storage(basePath: "Leitung").ListAsync("")));
+        Assert.False(await Storage(basePath: "Leitung").IsAvailableAsync());
+        Assert.False(await Storage(basePath: "liste.txt").IsAvailableAsync());
+        Assert.False(await Storage(basePath: "fehlt").IsAvailableAsync());
+        Assert.True(await Storage(basePath: "Alle").IsAvailableAsync());
+        Assert.True(await Storage().IsAvailableAsync());
+    }
+
+    // ---------------------------------------------------------------- Links
+
+    [Fact]
+    public async Task A_link_is_one_in_the_list_and_on_its_own()
+    {
+        _server.Folder("Archiv").File(@"Archiv\2026.txt", "wichtig").Junction("Aktuell", "Archiv").Junction("Leer", "Fehlt");
+        var storage = Storage();
+
+        Assert.Equal(["Aktuell", "Leer"], (await storage.ListAsync("")).Entries.Where(entry => entry.IsSymlink).Select(entry => entry.Name));
+
+        var link = await storage.GetAsync("Aktuell");
+        Assert.Equal((true, true), (link!.IsDirectory, link.IsSymlink));
+        Assert.Null(await storage.GetAsync("Leer"));
+
+        // Was dahinter liegt, ist keiner.
+        Assert.Equal((false, 7), ((await storage.GetAsync("Aktuell/2026.txt"))!.IsSymlink, (await storage.GetAsync("Aktuell/2026.txt"))!.Size));
+        Assert.False((await storage.GetAsync("Archiv"))!.IsSymlink);
+
+        Assert.True((await storage.RenameAsync("Aktuell", "Jetzt")).IsSymlink);
+    }
+
+    [Fact]
+    public async Task A_folder_behind_something_that_is_none_itself_is_behind_a_link()
+    {
+        _server.Folder("Archiv").File(@"Archiv\2026.txt").PlainLink("Aktuell", "Archiv");
+
+        var link = await Storage().GetAsync("Aktuell");
+
+        Assert.Equal((true, true), (link!.IsDirectory, link.IsSymlink));
+    }
+
+    [Fact]
+    public async Task A_real_folder_with_the_mark_of_a_link_is_none()
+    {
+        // Die Suche sieht in Links nicht hinein, und beim Verschieben bleibt an der Quelle, was dahinter liegt.
+        _server.CloudFolder("Wolke").File(@"Wolke\a.txt");
+        var storage = Storage();
+
+        var listed = Assert.Single((await storage.ListAsync("")).Entries);
+        Assert.Equal((true, false), (listed.IsDirectory, listed.IsSymlink));
+        Assert.False((await storage.GetAsync("Wolke"))!.IsSymlink);
+    }
+
     // ---------------------------------------------------------------- Löschen
 
     [Fact]
@@ -168,8 +241,6 @@ public sealed class SmbStorageTests
             .Folder("Archiv").File(@"Archiv\2026.txt", "wichtig")
             .Junction(@"Projekt\Archiv", "Archiv").Junction("Aktuell", "Archiv");
         var storage = Storage();
-
-        Assert.True((await storage.ListAsync("Projekt")).Entries.Single(entry => entry.Name == "Archiv").IsSymlink);
 
         await storage.DeleteAsync("Aktuell");
         await storage.DeleteAsync("Projekt");
@@ -182,8 +253,7 @@ public sealed class SmbStorageTests
     [Fact]
     public async Task A_real_folder_with_the_mark_of_a_link_is_emptied_first()
     {
-        // So sieht ein Ordner von OneDrive aus.
-        _server.Folder("Wolke", FileAttributes.Directory | FileAttributes.ReparsePoint).File(@"Wolke\a.txt").File(@"Wolke\b.txt");
+        _server.CloudFolder("Wolke").File(@"Wolke\a.txt").File(@"Wolke\b.txt");
 
         await Storage().DeleteAsync("Wolke");
 
@@ -294,8 +364,8 @@ public sealed class SmbStorageTests
         Assert.Equal(["a.txt"], (await Storage(share: "daten$").ListAsync("")).Entries.Select(entry => entry.Name));
     }
 
-    private IStorageProvider Storage(string share = "Daten") => new SmbStorageProvider(
-        new StorageRoot { Name = "Freigabe", StorageType = StorageType.Smb, BasePath = "" },
+    private IStorageProvider Storage(string share = "Daten", string basePath = "") => new SmbStorageProvider(
+        new StorageRoot { Name = "Freigabe", StorageType = StorageType.Smb, BasePath = basePath },
         new ConnectionSettings { Host = "server", Share = share },
         () => _server);
 
