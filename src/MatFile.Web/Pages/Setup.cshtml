@@ -1,0 +1,25 @@
+@page
+@model SetupModel
+@{
+    Layout = "_LayoutAuth";
+    ViewData["Title"] = L["Setup.Title"].Value;
+    ViewData["PageSub"] = L["Setup.Subtitle"].Value;
+}
+
+@if (!string.IsNullOrEmpty(Model.ErrorMessage))
+{
+    <div class="mat-alert mat-alert--danger" role="alert">
+        @UiHtml.Icon("x-circle")
+        <div class="mat-alert__body">@Model.ErrorMessage</div>
+    </div>
+}
+
+<form class="mat-form" method="post" novalidate id="setup-form">
+    <input type="hidden" asp-for="ReturnUrl" />
+    <mat-field name="Input.Email" kind="email" label="@L["User.Email"]" value="@Model.Input.Email" required autocomplete="username" autofocus msg-required="@L["User.Error.EmailInvalid"]" />
+    <mat-field name="Input.Password" kind="password" label="@L["Login.Password"]" required autocomplete="new-password" hint="@L["ChangePassword.Hint", Model.MinPasswordLength]" msg-required="@L["Login.PasswordRequired"]" />
+    <mat-field name="Input.ConfirmPassword" kind="password" label="@L["Setup.Confirm"]" required autocomplete="new-password" msg-required="@L["Setup.ConfirmRequired"]" />
+    <div class="mat-btn-row mat-btn-row--plain">
+        <button type="submit" class="mat-btn mat-btn--primary mat-btn--block">@UiHtml.Icon("check")<span>@L["Setup.Submit"]</span></button>
+    </div>
+</form>

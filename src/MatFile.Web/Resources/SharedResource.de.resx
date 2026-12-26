@@ -86,6 +86,13 @@
   <data name="Login.SignedOut"><value>Du bist abgemeldet.</value></data>
   <data name="Login.WithIdentity"><value>Mit MatIdentity anmelden</value></data>
 
+  <data name="Setup.Title"><value>MatFile einrichten</value></data>
+  <data name="Setup.Subtitle"><value>Lege dein Konto an. Es wird Administrator.</value></data>
+  <data name="Setup.Confirm"><value>Kennwort wiederholen</value></data>
+  <data name="Setup.ConfirmRequired"><value>Bitte das Kennwort wiederholen.</value></data>
+  <data name="Setup.Submit"><value>Konto anlegen</value></data>
+  <data name="Setup.TooShort"><value>Das Kennwort muss mindestens {0} Zeichen haben.</value></data>
+
   <data name="ChangePassword.Title"><value>Kennwort ändern</value></data>
   <data name="ChangePassword.Forced"><value>Bitte vergib ein eigenes Kennwort, bevor du weiterarbeitest.</value></data>
   <data name="ChangePassword.Current"><value>Aktuelles Kennwort</value></data>

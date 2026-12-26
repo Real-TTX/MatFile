@@ -59,9 +59,14 @@ public class MatFileFactory : WebApplicationFactory<Program>
 
     public string DataDirectory => _data;
 
+    /// <summary>In der Entwicklung legt der DbSeeder admin/admin an, sonst wartet die Einrichtungsseite.</summary>
+    protected virtual string HostEnvironment => "Development";
+
     protected override void ConfigureWebHost(IWebHostBuilder builder)
     {
-        builder.UseEnvironment("Development");
+        builder.UseEnvironment(HostEnvironment);
+        // Die Dateien aus MatUi findet die ungepackte App sonst nur in der Entwicklung.
+        builder.UseStaticWebAssets();
         // Program liest das, bevor der Host gebaut ist; noch einmal setzen, falls eine andere Factory es inzwischen geändert hat.
         Environment.SetEnvironmentVariable("MATFILE_DATA", _data);
 
@@ -151,6 +156,24 @@ public class MatFileFactory : WebApplicationFactory<Program>
         }
     }
 }
+
+/// <summary>Eine frische Installation im Betrieb: noch kein Konto.</summary>
+public class FirstRunFactory : MatFileFactory
+{
+    public FirstRunFactory()
+    {
+    }
+
+    protected FirstRunFactory(string authority)
+        : base(withKey: true, authority: authority)
+    {
+    }
+
+    protected override string HostEnvironment => "Production";
+}
+
+/// <summary>Dasselbe mit MatIdentity.</summary>
+public sealed class FirstRunIdentityFactory() : FirstRunFactory(IdentityFactory.Authority);
 
 /// <summary>Ohne <c>MAT_API_KEY</c>: der geschützte Teil antwortet allen mit 401.</summary>
 public sealed class NoKeyFactory() : MatFileFactory(withKey: false, authority: null);

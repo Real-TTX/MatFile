@@ -55,6 +55,61 @@ public sealed class UserService
         _logger = logger;
     }
 
+    // ---------------------------------------------------------------- Der erste Aufruf
+
+    /// <summary>Zwei gleichzeitige erste Aufrufe legen nicht zwei Administratoren an.</summary>
+    private static readonly SemaphoreSlim FirstAdministrator = new(1, 1);
+
+    /// <summary>Gibt es noch gar kein Konto? Dann legt die Einrichtungsseite den Administrator an.</summary>
+    public async Task<bool> NeedsSetupAsync(CancellationToken cancellationToken = default)
+        => !await _db.User.AnyAsync(cancellationToken);
+
+    /// <summary>
+    /// Legt das erste Konto an, einen Administrator; der Benutzername ist der Teil der Adresse vor dem @. Gibt es schon ein Konto,
+    /// scheitert es ohne Satz (<see cref="SaveResult.Error"/> ist null).
+    /// </summary>
+    public async Task<SaveResult> CreateFirstAdministratorAsync(string email, string password, CancellationToken cancellationToken = default)
+    {
+        if (password.Length < _config.Settings.MinPasswordLength)
+        {
+            return new SaveResult(false, _text["Setup.TooShort", _config.Settings.MinPasswordLength]);
+        }
+
+        email = email.Trim();
+
+        await FirstAdministrator.WaitAsync(cancellationToken);
+        try
+        {
+            if (!await NeedsSetupAsync(cancellationToken))
+            {
+                return new SaveResult(false);
+            }
+
+            var role = await _db.Role.FirstAsync(r => r.Name == DbSeeder.AdministratorRole, cancellationToken);
+            var username = await UniqueUsernameAsync(email.Split('@')[0], cancellationToken);
+            var user = new User
+            {
+                Username = username,
+                DisplayName = username,
+                Email = email,
+                PasswordHash = _hasher.Hash(password),
+                IsActive = true,
+                // Konto und Rolle in einem Zug: ein Konto ohne Rechte sperrte alle aus.
+                UserRoles = [new UserRole { RoleId = role.Id }]
+            };
+
+            _db.User.Add(user);
+            await _db.SaveChangesAsync(cancellationToken);
+
+            _logger.LogInformation("Erster Aufruf: Administrator '{Username}' angelegt", user.Username);
+            return new SaveResult(true, null, user.Id);
+        }
+        finally
+        {
+            FirstAdministrator.Release();
+        }
+    }
+
     // ---------------------------------------------------------------- Anmeldung über MatIdentity
 
     /// <summary>

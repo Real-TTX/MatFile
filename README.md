@@ -138,7 +138,8 @@ volumes:
 docker compose up -d
 ```
 
-Open **http://localhost:2222** and sign in with **`admin` / `admin`**
+Open **http://localhost:2222** and create your account: the first one is the administrator. Do it right away, because until
+then anybody who reaches the page can
 (health check: `/api/health`; the older `/healthz` still answers). The `matfile-data` volume keeps the database, the
 configuration and the session keys, so an update is just `docker compose pull &&
 docker compose up -d`.
@@ -229,7 +230,7 @@ token even for reading, so a build of your own needs `NUGET_AUTH_TOKEN` in the e
 | `ASPNETCORE_HTTP_PORTS` | `2222` | Port inside the container |
 | `MATFILE_DATA` | `/data` | Data directory (SQLite, config, keys, thumbnails) |
 | `PUID` / `PGID` | – | Optional: run as an unprivileged user |
-| `MATFILE_ADMIN_PASSWORD` | `admin` | Initial password for `admin` on first start |
+| `MATFILE_ADMIN_PASSWORD` | – | Optional: creates the account `admin` with this password on the first start, instead of the setup page |
 | `TZ` | `Europe/Berlin` | Time zone |
 | `MATFILE_TRUSTED_PROXIES` | – | Optional: addresses or networks of a reverse proxy **outside** your own network (`203.0.113.7, 198.51.100.0/24`). A proxy on the same machine or in a private network is trusted anyway; what anybody else says in `X-Forwarded-For` and `X-Forwarded-Proto` is ignored |
 | `MAT_PUBLIC_URL` | – | Optional: the address people open (`https://files.example.com`), for the page an app opens to connect a device. Without it the address of the request counts |

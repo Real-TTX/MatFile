@@ -86,6 +86,13 @@
   <data name="Login.SignedOut"><value>You are signed out.</value></data>
   <data name="Login.WithIdentity"><value>Sign in with MatIdentity</value></data>
 
+  <data name="Setup.Title"><value>Set up MatFile</value></data>
+  <data name="Setup.Subtitle"><value>Create your account. It will be the administrator.</value></data>
+  <data name="Setup.Confirm"><value>Repeat password</value></data>
+  <data name="Setup.ConfirmRequired"><value>Please repeat the password.</value></data>
+  <data name="Setup.Submit"><value>Create account</value></data>
+  <data name="Setup.TooShort"><value>The password must be at least {0} characters long.</value></data>
+
   <data name="ChangePassword.Title"><value>Change password</value></data>
   <data name="ChangePassword.Forced"><value>Please choose your own password before you continue.</value></data>
   <data name="ChangePassword.Current"><value>Current password</value></data>

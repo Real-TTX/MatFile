@@ -164,6 +164,7 @@ builder.Services.Configure<WebEncoderOptions>(options =>
 builder.Services.AddRazorPages(options =>
 {
     options.Conventions.AllowAnonymousToPage("/Login");
+    options.Conventions.AllowAnonymousToPage("/Setup");
     options.Conventions.AllowAnonymousToPage("/Error");
     options.Conventions.AllowAnonymousToPage("/SetLanguage");
     // Die Verwaltung: jeder Bereich braucht sein eigenes Recht (dasselbe wie an den Endpunkten unter /api).
@@ -219,7 +220,7 @@ builder.Services.AddRateLimiter(options =>
 });
 
 static bool IsLoginPath(PathString path)
-    => path.StartsWithSegments("/Login") || path.StartsWithSegments("/Account/ChangePassword");
+    => path.StartsWithSegments("/Login") || path.StartsWithSegments("/Setup") || path.StartsWithSegments("/Account/ChangePassword");
 
 // Hinter einem Reverse-Proxy steht die echte Adresse in X-Forwarded-For; darum kümmert
 // sich UseForwardedHeaders, das vor dem Limiter läuft.

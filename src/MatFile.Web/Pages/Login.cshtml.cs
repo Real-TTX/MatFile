@@ -85,6 +85,12 @@ public class LoginModel : PageModel
             return Redirect(SafeReturnUrl());
         }
 
+        // Noch kein Konto: zuerst legt jemand das des Administrators an.
+        if (await _users.NeedsSetupAsync(HttpContext.RequestAborted))
+        {
+            return RedirectToPage("/Setup", new { returnUrl = ReturnUrl });
+        }
+
         // Automatische Anmeldung: gleich weiter zu MatIdentity, kein lokales Formular im Weg.
         if (IdentityEnabled && !Local && !SignedOut && !SsoError && !Denied)
         {
