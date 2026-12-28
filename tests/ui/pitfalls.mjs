@@ -209,6 +209,8 @@ try {
     });
 
     await attempt('„Alle Speicherorte“ löst einen angehefteten Tab nicht auf', async () => {
+        // Erst weg vom Explorer: er speichert seine Tabs mit Verzögerung und überschriebe sonst den hier gesetzten.
+        await page.goto(`${base}/Account/ChangePassword`);
         await api(page, 'PUT', '/api/tabs', [{ rootId: zwei, path: 'Viele', title: 'Viele', sortOrder: 0, isActive: true }]);
         await page.goto(base);
         await page.locator('.mf-row').first().waitFor();
