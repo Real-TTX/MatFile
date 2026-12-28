@@ -20,6 +20,7 @@ dotnet test MatFile.slnx
 | `PasswordHasherTests.cs` | PBKDF2-Format, eigenes Salz je Hash, abgelehnte Fremdformate |
 | `ConnectionPoolTests.cs` | Wiederverwenden, nie zwei Ausleihen derselben Verbindung, Kaputtes und Abgerissenes wird geschlossen, Höchstzahl je Gegenstelle, Aufräumen und Beenden, Schlüssel verrät das Kennwort nicht |
 | `RootPermissionsTests.cs` | Rechte mehrerer Rollen addieren sich |
+| `Platform/BridgeTests.cs` | Verwaltung › MatCloud (Rechte, Code, Name, Ausschalten, Trennen), wann die Brücke zu bleiben muss, und ein Besucher durch den echten Tunnel: Anmeldung, Download, Bremse je Besucher; und dass die Seite einer anderen Brücke nichts ändert. `BridgeCloud.cs` ist das kleine MatCloud dazu, auf echten Sockets nach MatDesign `docs/BRIDGE.md` |
 
 Die CI führt sie bei jedem Push mit aus (`dotnet test MatFile.slnx`).
 

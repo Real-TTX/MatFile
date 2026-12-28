@@ -20,6 +20,7 @@
         ("/Admin/Roles", "shield", "Admin.Roles", User.HasPermission(Permission.ManageRoles)),
         ("/Admin/Locations", "server", "Admin.Roots", User.HasPermission(Permission.ManageRoots)),
         ("/Admin/Activity", "activity", "Activity.Title", User.HasPermission(Permission.ViewActivityLog)),
+        ("/Admin/MatCloud", "cloud", "Admin.MatCloud", User.HasPermission(Permission.ManageSettings)),
         ("/Admin/System", "settings", "Admin.System", User.HasPermission(Permission.ManageSettings)),
     ];
     var adminUrl = areas.FirstOrDefault(a => a.Show).Url;

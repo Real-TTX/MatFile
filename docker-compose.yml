@@ -31,6 +31,7 @@ services:
       # MATIDENTITY_CLIENT_ID: "matfile"
       # MATIDENTITY_CLIENT_SECRET: ""
       # MATIDENTITY_INTERNAL_URL: ""       # http://matidentity:2300 innerhalb von Docker
+      # Von außen erreichbar über MatCloud: braucht hier nichts, nur ausgehende Verbindungen (Verwaltung › MatCloud).
     volumes:
       # Konfiguration, SQLite-Datenbank, Session-Keys, Thumbnails
       - matfile-data:/data

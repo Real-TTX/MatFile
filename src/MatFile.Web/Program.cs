@@ -55,6 +55,7 @@ builder.Services.AddSingleton<JobService>();
 builder.Services.AddHostedService<JobRunner>();
 builder.Services.AddSingleton<SearchService>();
 builder.Services.AddScoped<SystemStatusService>();
+builder.Services.AddScoped<CloudBridgeService>();
 builder.Services.AddSingleton<StorageSurveyCache>();
 // Offene Verbindungen zu SFTP und FTP wiederverwenden - das Anmelden kostet
 // bei SSH mehrere hundert Millisekunden je Anfrage.
@@ -139,8 +140,21 @@ builder.Services.AddAuthentication(MatFileClaims.AuthenticationScheme)
         options.AppName = "MatFile";
         options.PagePath = "/Account/Devices";
         options.Clients["matdrive-ios"] = "MatDrive (iOS)";
-        options.PublicUrl = _ => platform.AppPublicUrl;
+        options.PublicUrl = http => CloudBridgeService.PublicAddress(platform.AppPublicUrl, http.RequestServices.GetRequiredService<MatCloudBridge>().Current);
     });
+
+// Verwaltung › MatCloud: die Verbindung mit einem Konto dort (/data/matplatform/matcloud.json) und die Brücke, über die MatFile von außen
+// erreichbar ist (MatDesign docs/BRIDGE.md). Es passiert nichts, bevor ein Administrator beides einschaltet.
+builder.Services.AddMatCloudConnection(options =>
+{
+    options.App = MatFilePlatform.AppId;
+    options.AppName = AppInfo.ProductName;
+    options.AppVersion = AppInfo.CurrentVersion;
+    options.DataDirectory = paths.DataDirectory;
+    options.PublicUrl = platform.AppPublicUrl;
+});
+builder.Services.AddMatCloudBridge(options =>
+    options.Problem = (services, cancellationToken) => services.GetRequiredService<CloudBridgeService>().FindProblemAsync(cancellationToken));
 
 builder.Services.AddAuthorizationBuilder()
     .AddMatFilePolicies()
@@ -172,6 +186,7 @@ builder.Services.AddRazorPages(options =>
     options.Conventions.AuthorizeFolder("/Admin/Roles", MatFilePolicies.ManageRoles);
     options.Conventions.AuthorizeFolder("/Admin/Locations", MatFilePolicies.ManageRoots);
     options.Conventions.AuthorizePage("/Admin/Activity", MatFilePolicies.ViewActivityLog);
+    options.Conventions.AuthorizePage("/Admin/MatCloud", MatFilePolicies.ManageSettings);
     options.Conventions.AuthorizePage("/Admin/System", MatFilePolicies.ManageSettings);
     // Dateien gehen nie über eine Seite: ein Formular ist klein. Ohne Grenze belegte jeder ohne Anmeldung 30 MB Arbeitsspeicher je Anfrage.
     options.Conventions.ConfigureFilter(new RequestSizeLimitAttribute(256 * 1024));
@@ -223,9 +238,9 @@ static bool IsLoginPath(PathString path)
     => path.StartsWithSegments("/Login") || path.StartsWithSegments("/Setup") || path.StartsWithSegments("/Account/ChangePassword");
 
 // Hinter einem Reverse-Proxy steht die echte Adresse in X-Forwarded-For; darum kümmert
-// sich UseForwardedHeaders, das vor dem Limiter läuft.
+// sich UseForwardedHeaders, das vor dem Limiter läuft. Bei IPv6 zählt das /64: so viele Adressen hat ein einziger Anschluss.
 static string ClientKey(HttpContext context)
-    => context.Connection.RemoteIpAddress?.ToString() ?? "unbekannt";
+    => MatDeviceRequests.Neighbours(context.Connection.RemoteIpAddress?.ToString());
 
 // MatFile läuft typischerweise hinter einem Reverse-Proxy des NAS.
 var proxies = TrustedProxies.Parse(builder.Configuration[TrustedProxies.Variable]);
@@ -256,6 +271,7 @@ app.UseRequestLocalization();
 // Nach UseRouting: die Grenze der anonymen Plattform-Endpunkte (/api, /api/health) hängt am Endpunkt.
 app.UseRateLimiter();
 app.UseAuthentication();
+app.UseOwnPagesOnly();
 app.UseAuthorization();
 
 // Erzwungener Kennwortwechsel (erste Anmeldung oder Zurücksetzen durch einen Administrator).

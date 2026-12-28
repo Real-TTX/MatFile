@@ -14,7 +14,7 @@ const SIZES = [
 ];
 
 const PAGES = ['/', '/Admin/Users', '/Admin/Users/Edit', '/Admin/Roles', '/Admin/Roles/Edit', '/Admin/Locations',
-    '/Admin/Locations/Edit', '/Admin/Activity', '/Admin/System', '/Account/ChangePassword', '/Account/Devices'];
+    '/Admin/Locations/Edit', '/Admin/Activity', '/Admin/MatCloud', '/Admin/System', '/Account/ChangePassword', '/Account/Devices'];
 
 const browser = await launch();
 const place = `Ansicht ${Date.now() % 1000000}`;

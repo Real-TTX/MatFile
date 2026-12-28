@@ -1,0 +1,131 @@
+@page
+@using MatPlatform
+@model MatFile.Web.Pages.Admin.MatCloudModel
+@{
+    ViewData["Title"] = L["Admin.MatCloud"].Value;
+    ViewData["PageSub"] = L["MatCloud.Subtitle"].Value;
+    ViewData["Crumbs"] = new List<(string, string?)> { (L["Admin.Title"].Value, null), (L["Admin.MatCloud"].Value, null) };
+    ViewData["Width"] = "narrow";
+    var status = Model.Status;
+    var bridge = Model.Bridge;
+}
+
+<div class="mat-form" data-matcloud-state="@Model.Watch">
+    <partial name="_MatFormSummary" model="ViewData.ModelState" />
+
+    @if (Model.ConnectionMessage is { } message)
+    {
+        <div class="mat-alert mat-alert--warning" role="status">@UiHtml.Icon("alert")<div class="mat-alert__body">@message</div></div>
+    }
+
+    @if (status.State == MatCloudState.Pending)
+    {
+        <form class="mat-card" method="post">
+            <div class="mat-card__head">@UiHtml.Icon("link")<h2 class="mat-card__title">@L["MatCloud.Connection"]</h2></div>
+            <div class="mat-card__body mat-form">
+                <p>@L["MatCloud.CodeHint"]</p>
+                <div class="mat-stat">
+                    <div class="mat-stat__label">@L["MatCloud.Code"]</div>
+                    <div class="mat-stat__value" data-matcloud-code>@status.Code</div>
+                </div>
+                <div class="mat-btn-row">
+                    <a class="mat-btn mat-btn--primary" href="@status.VerificationUrl" target="_blank" rel="noopener">@UiHtml.Icon("external")<span>@L["MatCloud.CodeOpen"]</span></a>
+                    <button type="submit" class="mat-btn mat-btn--secondary" asp-page-handler="Cancel">@UiHtml.Icon("x")<span>@L["Explorer.Cancel"]</span></button>
+                </div>
+            </div>
+        </form>
+    }
+    else if (status.IsConnected)
+    {
+        <form class="mat-card" method="post" novalidate>
+            <div class="mat-card__head">@UiHtml.Icon("globe")<h2 class="mat-card__title">@L["MatCloud.Bridge"]</h2></div>
+            <div class="mat-card__body mat-form">
+                @if (Model.Hindrance is { } hindrance)
+                {
+                    <div class="mat-alert mat-alert--warning" role="status">@UiHtml.Icon("alert")<div class="mat-alert__body">@hindrance</div></div>
+                }
+
+                @if (bridge.Wanted)
+                {
+                    <dl class="mat-kv">
+                        <dt>@L["MatCloud.Address"]</dt>
+                        <dd><a href="@bridge.Address" target="_blank" rel="noopener">@bridge.Address</a></dd>
+                        <dt>@L["MatCloud.State"]</dt>
+                        <dd>
+                            @if (bridge.Connected)
+                            {
+                                <span class="mat-pill mat-pill--ok">@L["MatCloud.StateUp"]</span>
+                            }
+                            else if (Model.Hindrance is null)
+                            {
+                                <span class="mat-pill mat-pill--busy">@L["MatCloud.StateConnecting"]</span>
+                            }
+                            else
+                            {
+                                <span class="mat-pill mat-pill--warn">@L["MatCloud.StateDown"]</span>
+                            }
+                        </dd>
+                    </dl>
+                }
+                else if (bridge.Available != false)
+                {
+                    <mat-field name="Name" label="@L["MatCloud.Name"]" value="@Model.Name" required maxlength="40" autocomplete="off"
+                               hint="@(bridge.Domain is { } domain ? L["MatCloud.NameHint", domain].Value : null)" />
+                }
+
+                <p class="mat-hint">@L["MatCloud.BridgeHint"]</p>
+
+                @if (bridge.Wanted)
+                {
+                    <div class="mat-btn-row">
+                        <button type="button" class="mat-btn mat-btn--primary" data-copy="@bridge.Address">@UiHtml.Icon("copy")<span>@L["MatCloud.CopyAddress"]</span></button>
+                        <button type="submit" class="mat-btn mat-btn--danger" asp-page-handler="Close" data-confirm="@L["MatCloud.CloseQuestion"]" data-confirm-ok="@L["MatCloud.Close"]">@UiHtml.Icon("power")<span>@L["MatCloud.Close"]</span></button>
+                    </div>
+                }
+                else if (bridge.Available != false)
+                {
+                    <div class="mat-btn-row">
+                        <button type="submit" class="mat-btn mat-btn--primary" asp-page-handler="Open">@UiHtml.Icon("globe")<span>@L["MatCloud.Open"]</span></button>
+                    </div>
+                }
+            </div>
+        </form>
+    }
+    else if (status.State == MatCloudState.NotConnected)
+    {
+        <form class="mat-card" method="post" novalidate>
+            <div class="mat-card__head">@UiHtml.Icon("cloud")<h2 class="mat-card__title">@L["MatCloud.Connection"]</h2></div>
+            <div class="mat-card__body mat-form">
+                <mat-field name="Server" kind="url" label="@L["MatCloud.Server"]" value="@Model.Server" required autocomplete="off" />
+                <div class="mat-btn-row">
+                    <button type="submit" class="mat-btn mat-btn--primary" asp-page-handler="Connect">@UiHtml.Icon("link")<span>@L["MatCloud.Connect"]</span></button>
+                </div>
+            </div>
+        </form>
+    }
+
+    @if (status.State is MatCloudState.Connected or MatCloudState.Lost)
+    {
+        <form class="mat-card" method="post">
+            <div class="mat-card__head">@UiHtml.Icon("cloud")<h2 class="mat-card__title">@L["MatCloud.Connection"]</h2></div>
+            <div class="mat-card__body mat-form">
+                <dl class="mat-kv">
+                    <dt>@L["MatCloud.Server"]</dt><dd>@status.Server?.TrimEnd('/')</dd>
+                    <dt>@L["MatCloud.Account"]</dt><dd>@(string.IsNullOrEmpty(status.DisplayName) ? status.UserName : status.DisplayName)</dd>
+                    <dt>@L["MatCloud.Device"]</dt><dd>@status.DeviceName</dd>
+                </dl>
+                <div class="mat-btn-row">
+                    @if (status.State == MatCloudState.Lost)
+                    {
+                        <button type="submit" class="mat-btn mat-btn--primary" asp-page-handler="Connect" name="Server" value="@status.Server">@UiHtml.Icon("link")<span>@L["MatCloud.ConnectAgain"]</span></button>
+                    }
+                    <button type="submit" class="mat-btn mat-btn--danger" asp-page-handler="Disconnect" data-confirm="@L["MatCloud.DisconnectQuestion"]" data-confirm-ok="@L["MatCloud.Disconnect"]">@UiHtml.Icon("x")<span>@L["MatCloud.Disconnect"]</span></button>
+                </div>
+            </div>
+        </form>
+    }
+</div>
+
+@section Scripts {
+    <script src="~/js/matcloud.js" asp-append-version="true"></script>
+}

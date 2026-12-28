@@ -58,6 +58,7 @@ and a user management that decides who may see and change what.
 - Account lockout and a **rate limit** on sign-in attempts, forced password change
 - Sessions survive a container restart, **activity log** across all actions
 - **Apps on other devices** sign in through the browser with a key of their own, which you can disconnect at any time
+- **Reachable from outside without touching the router**, if you want: through an address of your own at MatCloud
 
 ## Screenshots
 
@@ -233,7 +234,7 @@ token even for reading, so a build of your own needs `NUGET_AUTH_TOKEN` in the e
 | `MATFILE_ADMIN_PASSWORD` | – | Optional: creates the account `admin` with this password on the first start, instead of the setup page |
 | `TZ` | `Europe/Berlin` | Time zone |
 | `MATFILE_TRUSTED_PROXIES` | – | Optional: addresses or networks of a reverse proxy **outside** your own network (`203.0.113.7, 198.51.100.0/24`). A proxy on the same machine or in a private network is trusted anyway; what anybody else says in `X-Forwarded-For` and `X-Forwarded-Proto` is ignored |
-| `MAT_PUBLIC_URL` | – | Optional: the address people open (`https://files.example.com`), for the page an app opens to connect a device. Without it the address of the request counts |
+| `MAT_PUBLIC_URL` | – | Optional: the address people open (`https://files.example.com`), for the page an app opens to connect a device. Without it the address at MatCloud counts while it is connected, else the address of the request |
 | `MAT_API_KEY` | – | Optional: the key for the platform API (`X-Api-Key` on `/api/state`, `/api/configure`, `/api/actions`). Without it only a token of MatIdentity is accepted there. Mattiverse sets it |
 | `MATIDENTITY_AUTHORITY` | – | Optional: the address of MatIdentity (`https://id.example.com`). Set = sign-in through MatIdentity |
 | `MATIDENTITY_CLIENT_ID` | `matfile` | The client of MatFile in MatIdentity |
@@ -265,6 +266,7 @@ choice stays with the user account.
 ├─ matfile.db      SQLite database
 ├─ config/         JSON configuration
 ├─ keys/           DataProtection keys (sessions survive restarts)
+├─ matplatform/    the connection with MatCloud (its token is encrypted) and whether the bridge is on
 ├─ thumbs/         thumbnail cache
 └─ temp/           chunked uploads, zip staging
 ```
@@ -283,6 +285,25 @@ used, and disconnects it.
 - It ends when you disconnect it, when the account is switched off or deleted, and when a new password is set.
 - Behind a reverse proxy MatFile needs the public address for the page it opens: the proxy passes `X-Forwarded-Proto` and
   the host on, or `MAT_PUBLIC_URL` names it.
+
+## Reachable from outside through MatCloud
+
+A MatFile at home, behind a router or CGNAT, can get an address of its own below a domain of MatCloud. MatFile only opens
+outgoing connections; nothing changes in the router or in the compose file.
+
+1. *Administration → MatCloud → Connect*: open MatCloud and confirm the code there.
+2. Choose a name and press *Make reachable*. `https://<name>.<domain>` now leads to this MatFile, for the browser and for apps.
+
+Worth knowing:
+
+- Your account in MatCloud needs the permission for it; its administrator gives it.
+- MatFile's own sign-in is what protects it. The address therefore stays closed while there is no account yet, or while an
+  administrator still has the start password of the development stack.
+- **MatCloud passes the traffic on and could read it.**
+- The sign-in brake and the activity log see the real address of each visitor. `MATFILE_TRUSTED_PROXIES` is not needed for it.
+- MatFile needs an http address in the container (`ASPNETCORE_HTTP_PORTS`, the default).
+- With MatIdentity, register `https://<name>.<domain>/signin-oidc` and `/signout-callback-oidc` there as well. The local
+  sign-in works at once.
 
 ## Mat platform: API and sign-in through MatIdentity
 
