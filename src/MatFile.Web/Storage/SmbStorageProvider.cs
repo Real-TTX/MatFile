@@ -510,21 +510,60 @@ public sealed class SmbStorageProvider : IStorageProvider, IStorageSpace
         return handle;
     }
 
-    private List<FileFullDirectoryInformation> Children(Session session, string path)
+    /// <summary>
+    /// Was in einem Ordner ist, und die Nummern, die der Server Ordnern gibt (0: er gibt keine): seine eigene und die des Ordners darüber,
+    /// wie der Server ihn sieht.
+    /// </summary>
+    private sealed record Folder(List<FileIdBothDirectoryInformation> Children, ulong Id, ulong Above)
+    {
+        /// <summary>Darüber liegt ein anderer Ordner als der, in dem er gefunden wurde: dann führte ein Link hierher.</summary>
+        public bool IsSomewhereElse(ulong foundIn) => Above != 0 && foundIn != 0 && Above != foundIn;
+    }
+
+    public Task<bool> IsHiddenLinkAsync(string relativePath, bool alone, CancellationToken cancellationToken = default)
+    {
+        var normalized = PathGuard.Normalize(relativePath);
+
+        if (normalized.Length == 0 || (ServerMode && !normalized.Contains('/')))
+        {
+            return Task.FromResult(false);
+        }
+
+        using var session = Connect(normalized);
+        return Task.FromResult(IsHiddenLink(session, normalized, Read(session, normalized), alone));
+    }
+
+    private bool IsHiddenLink(Session session, string path, Folder folder, bool alone)
+    {
+        var above = Read(session, PathGuard.GetParent(path) ?? string.Empty);
+
+        return folder.IsSomewhereElse(above.Id)
+            || (alone && folder.Id != 0 && above.Children.Any(child => child.FileId == folder.Id
+                && !string.Equals(child.FileName, path[(path.LastIndexOf('/') + 1)..], StringComparison.OrdinalIgnoreCase)));
+    }
+
+    private List<FileIdBothDirectoryInformation> Children(Session session, string path) => Read(session, path).Children;
+
+    private Folder Read(Session session, string path)
     {
         var handle = OpenFolder(session, path);
 
         try
         {
             List<QueryDirectoryFileInformation> files = [];
-            var status = session.Ask(() => session.Store.QueryDirectory(out files, handle, "*", FileInformationClass.FileFullDirectoryInformation));
+            var status = session.Ask(() => session.Store.QueryDirectory(out files, handle, "*", FileInformationClass.FileIdBothDirectoryInformation));
 
             if (status != NTStatus.STATUS_NO_MORE_FILES)
             {
                 Check(status, path);
             }
 
-            return files.OfType<FileFullDirectoryInformation>().Where(file => file.FileName is not ("." or "..")).ToList();
+            var entries = files.OfType<FileIdBothDirectoryInformation>().ToList();
+
+            return new Folder(
+                entries.Where(file => file.FileName is not ("." or "..")).ToList(),
+                entries.FirstOrDefault(file => file.FileName == ".")?.FileId ?? 0,
+                entries.FirstOrDefault(file => file.FileName == "..")?.FileId ?? 0);
         }
         finally
         {
@@ -788,12 +827,13 @@ public sealed class SmbStorageProvider : IStorageProvider, IStorageSpace
 
         using var session = Connect(normalized);
         var found = Look(session, normalized, itself: true) ?? throw StorageException.NotFound(normalized);
-        Remove(session, normalized, found.Attributes);
+        Remove(session, normalized, found.Attributes, null);
 
         return Task.CompletedTask;
     }
 
-    private void Remove(Session session, string path, FileAttributes attributes)
+    /// <param name="foundIn">Die Nummer des Ordners, in dem der Eintrag steht; null bei dem, den jemand ausgewählt hat.</param>
+    private void Remove(Session session, string path, FileAttributes attributes, ulong? foundIn)
     {
         var isDirectory = attributes.HasFlag(FileAttributes.Directory);
 
@@ -806,10 +846,19 @@ public sealed class SmbStorageProvider : IStorageProvider, IStorageSpace
 
         if (isDirectory)
         {
-            // SMB löscht nur leere Ordner, also erst den Inhalt.
-            foreach (var child in Children(session, path))
+            var folder = Read(session, path);
+
+            // Ein Link auf der Platte eines Samba-Servers sieht aus wie ein Ordner. Was dahinter liegt, soll niemand verlieren - und ihn selbst
+            // löscht Samba nur, wenn dahinter nichts ist.
+            if (folder.Children.Count > 0 && (foundIn is { } parent ? folder.IsSomewhereElse(parent) : IsHiddenLink(session, path, folder, alone: true)))
             {
-                Remove(session, PathGuard.Combine(path, child.FileName), child.FileAttributes);
+                throw new StorageException("access_denied", $"\"{path}\" is linked with another folder on the server and can only be deleted there.");
+            }
+
+            // SMB löscht nur leere Ordner, also erst den Inhalt.
+            foreach (var child in folder.Children)
+            {
+                Remove(session, PathGuard.Combine(path, child.FileName), child.FileAttributes, folder.Id);
             }
         }
 

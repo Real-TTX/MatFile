@@ -93,6 +93,27 @@ public sealed class FileJobsTests(MatFileFactory site) : IClassFixture<MatFileFa
         Assert.Equal(["Echt/a.jpg"], FilesHere());
     }
 
+    [Theory]
+    [InlineData("Fotos")]
+    [InlineData("Fotos/Verweis")]
+    public async Task Where_nothing_names_a_link_the_folder_behind_it_stays_full(string path)
+    {
+        var source = new MemoryStorage(StorageType.Smb)
+        {
+            HidesLinks = true,
+            Folders = { "Echt", "Fotos" },
+            Files = { ["Echt/a.jpg"] = "a", ["Fotos/b.jpg"] = "b" },
+            Links = { ["Fotos/Verweis"] = "Echt" }
+        };
+        var target = new MemoryStorage(StorageType.Local);
+
+        Assert.False(await TransferAsync(source, target, move: true, path));
+        Assert.Contains("Echt/a.jpg", source.Files.Keys);
+        Assert.Contains("Fotos/Verweis", source.Links.Keys);
+        Assert.Contains(path == "Fotos" ? "Fotos/Verweis/a.jpg" : "Verweis/a.jpg", target.Files.Keys);
+        Assert.Equal(path != "Fotos", source.Files.ContainsKey("Fotos/b.jpg"));
+    }
+
     [Fact]
     public async Task Where_only_the_list_names_a_link_the_folder_behind_it_stays_full()
     {
