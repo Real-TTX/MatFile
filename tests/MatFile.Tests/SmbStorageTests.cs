@@ -235,6 +235,38 @@ public sealed class SmbStorageTests
     // ---------------------------------------------------------------- Löschen
 
     [Fact]
+    public async Task A_link_that_samba_follows_silently_is_not_emptied()
+    {
+        _server.Folder("Archiv").File(@"Archiv\2026.txt", "wichtig")
+            .Folder("Projekt").File(@"Projekt\plan.txt").HiddenLink(@"Projekt\Altes", "Archiv").HiddenLink("Aktuell", "Archiv")
+            .Folder("Reise").HiddenLink(@"Reise\zurück", "Reise");
+        var storage = Storage();
+
+        // In einem anderen Ordner; neben seinem Ziel, wo niemand die beiden unterscheiden kann; und einer, der zu sich selbst führt.
+        foreach (var path in new[] { "Projekt", "Projekt/Altes", "Aktuell", "Archiv", "Reise" })
+        {
+            Assert.Equal("access_denied", (await Assert.ThrowsAsync<StorageException>(() => storage.DeleteAsync(path))).Code);
+        }
+
+        Assert.Equal("wichtig", _server.ContentOf(@"Archiv\2026.txt"));
+        Assert.True(await storage.IsHiddenLinkAsync("Projekt/Altes", alone: false));
+        Assert.False(await storage.IsHiddenLinkAsync("Archiv", alone: false));
+        Assert.True(await storage.IsHiddenLinkAsync("Archiv", alone: true));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_full_folder_is_deleted_with_and_without_numbers_of_the_server(bool hasIds)
+    {
+        _server.HasIds = hasIds;
+        _server.Folder("Reise").Folder(@"Reise\Tag 1").File(@"Reise\Tag 1\a.txt").File(@"Reise\b.txt").Folder("Anderes");
+
+        await Storage().DeleteAsync("Reise");
+        Assert.Equal(["Anderes"], _server.Entries.Keys);
+    }
+
+    [Fact]
     public async Task A_junction_is_deleted_itself_and_not_what_it_leads_to()
     {
         _server.Folder("Projekt").File(@"Projekt\plan.txt")

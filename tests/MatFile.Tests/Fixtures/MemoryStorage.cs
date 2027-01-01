@@ -24,6 +24,12 @@ internal class MemoryStorage(StorageType type) : IStorageProvider
 
     public Dictionary<string, StoragePermissions> Rights { get; } = [];
 
+    /// <summary>Wie Samba: ein Link sieht überall aus wie der Ordner, zu dem er führt.</summary>
+    public bool HidesLinks { get; init; }
+
+    public Task<bool> IsHiddenLinkAsync(string relativePath, bool alone, CancellationToken cancellationToken = default)
+        => Task.FromResult(HidesLinks && Links.ContainsKey(relativePath));
+
     /// <summary>Sagt auch zu einem Pfad, dass dort ein Link steht.</summary>
     public bool NamesLinks { get; init; }
 
@@ -50,7 +56,7 @@ internal class MemoryStorage(StorageType type) : IStorageProvider
 
         var entries = Folders.Where(name => name.Length > 0).Select(name => (Path: name, IsFolder: true, Size: 0, IsLink: false))
             .Concat(Files.Select(file => (Path: file.Key, IsFolder: false, Size: file.Value.Length, IsLink: false)))
-            .Concat(Links.Select(link => (Path: link.Key, IsFolder: false, Size: link.Value.Length, IsLink: true)))
+            .Concat(Links.Select(link => (Path: link.Key, IsFolder: HidesLinks, Size: HidesLinks ? 0 : link.Value.Length, IsLink: !HidesLinks)))
             .Where(entry => PathGuard.GetParent(entry.Path) == folder)
             .Select(entry => new StorageEntry(NameOf(entry.Path), PathGuard.Combine(path, NameOf(entry.Path)), entry.IsFolder, entry.Size, default, false, entry.IsLink));
 

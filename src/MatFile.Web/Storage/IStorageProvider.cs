@@ -71,4 +71,11 @@ public interface IStorageProvider
     /// False, wenn er deshalb stehen bleibt.
     /// </summary>
     Task<bool> DeleteEmptyDirectoryAsync(string relativePath, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Liegt ein Ordner in Wahrheit woanders, obwohl sein Eintrag nichts davon sagt? Samba folgt den Links auf seiner Platte stillschweigend.
+    /// Mit <paramref name="alone"/> zählt auch ein Ordner, zu dem daneben noch ein zweiter Name führt: einer der beiden ist ein Link, und
+    /// welcher, ist nicht zu erkennen.
+    /// </summary>
+    Task<bool> IsHiddenLinkAsync(string relativePath, bool alone, CancellationToken cancellationToken = default) => Task.FromResult(false);
 }

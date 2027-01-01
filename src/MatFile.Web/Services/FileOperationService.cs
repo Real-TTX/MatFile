@@ -499,7 +499,9 @@ public sealed class FileOperationService
                 folders[parent] = folder = await ReadFolderAsync(source.Provider, parent, ct);
             }
 
-            return folder[entry.Name].FirstOrDefault() is { } listed ? listed with { IsDirectory = entry.IsDirectory } : entry;
+            return folder[entry.Name].FirstOrDefault() is { } listed
+                ? listed with { IsDirectory = entry.IsDirectory, IsSymlink = listed.IsSymlink || (entry.IsDirectory && await source.Provider.IsHiddenLinkAsync(entry.Path, alone: true, ct)) }
+                : entry;
         }
     }
 
@@ -776,8 +778,10 @@ public sealed class FileOperationService
         {
             ct.ThrowIfCancellationRequested();
 
+            var isHiddenLink = take && IsFolder(child) && await source.IsHiddenLinkAsync(child.Path, alone: false, ct);
+
             // Hinter einem Link liegt der Inhalt eines anderen Ordners; der bleibt dort, weg kommt nur der Link.
-            await BuildCopyPlanAsync(source, target, child, PathGuard.Combine(destination, child.Name), overwrite, take && !entry.IsSymlink, plan, ct);
+            await BuildCopyPlanAsync(source, target, isHiddenLink ? child with { IsSymlink = true } : child, PathGuard.Combine(destination, child.Name), overwrite, take && !entry.IsSymlink, plan, ct);
         }
     }
 
